@@ -1,0 +1,199 @@
+#pragma once
+#include <juce_audio_utils/juce_audio_utils.h>
+#include <map>
+#include <vector>
+#include "PluginProcessor.h"
+
+// ============================================================================
+// DRIP-Layout: alles ist Tropfen.
+//  - Regler: Tropfen, dessen Spitze auf den Wert zeigt (+ Wertebogen)
+//  - Module: Saiten; getriggerte Steps hängen als Tropfen, Treffer fallen ab
+//  - Seq A/B: 64 Tropfen; FFT: Stalaktiten; Delay: Tropfen + Wellenringe
+// Zwei Looks per Umschalter: EXPERIMENTAL (dunkel) und CLASSIC (Max-Grau).
+// ============================================================================
+
+namespace drop
+{
+// Tropfenform: Körpermittelpunkt (0,0), Radius r, Spitze bei (0, -tip).
+juce::Path shape (float r, float tip);
+// Gefüllter, glänzender 3D-Tropfen. angle in Radiant (0 = Spitze nach oben).
+void fill (juce::Graphics&, juce::Point<float> centre, float r, float tip, float angle, juce::Colour, float gloss = 0.4f);
+void outline (juce::Graphics&, juce::Point<float> centre, float r, float tip, float angle, juce::Colour, float thickness);
+}
+
+class DroolLook : public juce::LookAndFeel_V4
+{
+public:
+    enum class Theme { Classic, Experimental };
+    void setTheme (Theme t);
+    Theme getTheme() const noexcept { return theme; }
+
+    juce::Colour bg, panel, ink, dim, track, accent, accent2, alert, liquid2;
+
+    // "Tropfenfarbe": Verlauf Lime -> Cyan (Classic: Blau -> Hellblau), t = 0..1
+    juce::Colour liquidAt (float t) const noexcept { return accent.interpolatedWith (liquid2, juce::jlimit (0.0f, 1.0f, t)); }
+
+    void drawRotarySlider (juce::Graphics&, int x, int y, int w, int h, float pos,
+                           float start, float end, juce::Slider&) override;
+    void drawButtonBackground (juce::Graphics&, juce::Button&, const juce::Colour&, bool over, bool down) override;
+    void drawComboBox (juce::Graphics&, int w, int h, bool down, int bx, int by, int bw, int bh, juce::ComboBox&) override;
+    juce::Font getLabelFont (juce::Label&) override;
+    juce::Font getTextButtonFont (juce::TextButton&, int) override;
+    juce::Font getComboBoxFont (juce::ComboBox&) override;
+
+    static juce::Path dropRect (juce::Rectangle<float> r); // Panel/Button: eine Ecke spitz
+
+private:
+    Theme theme = Theme::Experimental;
+};
+
+// Großer Play-Tropfen im Header
+class DropPlayButton : public juce::Button
+{
+public:
+    explicit DropPlayButton (DroolLook& l) : juce::Button ("Play"), look (l) { setClickingTogglesState (true); }
+    void paintButton (juce::Graphics&, bool over, bool down) override;
+    float pulse = 0.0f;     // 0..1, Beat-Hüllkurve
+    float beatFrac = 1.0f;  // 0..1 Position im Beat (für den Ring)
+private:
+    DroolLook& look;
+};
+
+class StepGrid : public juce::Component
+{
+public:
+    StepGrid (DroolProcessor::StepSeq& s, std::atomic<float>* lenParam, DroolLook& l)
+        : seq (s), len (lenParam), look (l) {}
+    void paint (juce::Graphics&) override;
+    void mouseDown (const juce::MouseEvent&) override;
+    void mouseDrag (const juce::MouseEvent&) override;
+
+private:
+    int cellAt (juce::Point<float>) const;
+    DroolProcessor::StepSeq& seq;
+    std::atomic<float>* len;
+    DroolLook& look;
+    bool paintValue = true;
+    int lastCell = -1;
+    int lastPos = -1;
+    double lastPosMs = 0.0;
+public:
+    double nowMs = 0.0; // vom Editor gesetzt (testbar ohne Echtzeit)
+};
+
+class DroolEditor : public juce::AudioProcessorEditor,
+                    public juce::FileDragAndDropTarget,
+                    private juce::Slider::Listener,
+                    private juce::Timer
+{
+public:
+    explicit DroolEditor (DroolProcessor&);
+    ~DroolEditor() override;
+
+    void paint (juce::Graphics&) override;
+    void paintOverChildren (juce::Graphics&) override;
+    void resized() override;
+
+    bool isInterestedInFileDrag (const juce::StringArray&) override { return true; }
+    void filesDropped (const juce::StringArray& files, int x, int y) override;
+
+    // für Snapshot/Video-Test
+    void advanceAnimation (float seconds) { tick (seconds); }
+    juce::Slider* findKnob (const juce::String& labelText);
+
+private:
+    using SliderAtt = juce::AudioProcessorValueTreeState::SliderAttachment;
+    using ButtonAtt = juce::AudioProcessorValueTreeState::ButtonAttachment;
+    using ComboAtt  = juce::AudioProcessorValueTreeState::ComboBoxAttachment;
+
+    struct Knob
+    {
+        juce::Slider slider;
+        juce::Label label;
+        std::unique_ptr<SliderAtt> att;
+    };
+
+    struct VoiceRow
+    {
+        juce::TextButton load { "+" };
+        juce::Label name;
+        juce::ComboBox rate;
+        juce::TextButton mute { "M" };
+        std::unique_ptr<ComboAtt> rateAtt;
+        std::unique_ptr<ButtonAtt> muteAtt;
+        std::array<Knob*, 6> knobs {}; // loop, density, range, pitch, decay, level
+        juce::Rectangle<int> bounds, stringArea;
+        int lastHit = 0;
+        float flash = 0.0f, wobble = 0.0f, wobblePhase = 0.0f;
+        // Pattern-Cache für die Darstellung
+        int loopLen = 16;
+        std::array<bool, DroolProcessor::kMaxSteps> trig {};
+        std::array<float, DroolProcessor::kMaxSteps> size {};
+    };
+
+    struct Particle { float x, y, vy, life; juce::Colour col; float r; };
+    struct Ripple   { float age; };
+    struct Drip     { float x, len, width, phase, speed, detachTimer; };
+    struct KnobDrip { float x, y, vy, life, r; juce::Colour col; };
+
+    Knob& makeKnob (const juce::String& paramId, const juce::String& text);
+    void timerCallback() override;
+    void sliderValueChanged (juce::Slider*) override;
+    void paintMeter (juce::Graphics&);
+    void tick (float dt);
+    void refreshPatterns();
+    void chooseSample (int voice);
+    void applyTheme();
+    float stepSpacing() const;
+
+    void paintHeader (juce::Graphics&);
+    void paintDrips (juce::Graphics&);
+    void paintVoices (juce::Graphics&);
+    void paintPanels (juce::Graphics&);
+    void paintFFT (juce::Graphics&, juce::Rectangle<float>);
+    void paintDelay (juce::Graphics&, juce::Rectangle<float>);
+
+    DroolProcessor& proc;
+    DroolLook look;
+
+    juce::OwnedArray<Knob> knobs;
+    std::array<VoiceRow, DroolProcessor::kNumVoices> rows;
+
+    juce::TextButton themeButton { "LOOK" };
+    DropPlayButton play { look };
+    juce::TextButton reseed { "RESEED" };
+    std::unique_ptr<ButtonAtt> playAtt;
+    Knob* kBpm = nullptr, * kSeed = nullptr, * kDensity = nullptr, * kRange = nullptr, * kMaster = nullptr;
+
+    std::array<juce::ComboBox, 2> seqTarget;
+    std::array<juce::TextButton, 2> freeze;
+    std::array<std::unique_ptr<ComboAtt>, 2> seqTargetAtt;
+    std::array<Knob*, 2> seqLen {};
+    std::unique_ptr<StepGrid> gridA, gridB;
+
+    juce::ComboBox fftMode;
+    std::unique_ptr<ComboAtt> fftModeAtt;
+    Knob* kFftThresh = nullptr, * kFftJitter = nullptr, * kFftMix = nullptr;
+    Knob* kDlyTime = nullptr, * kDlyFb = nullptr, * kDlyTone = nullptr, * kDlySeq = nullptr, * kDlyMix = nullptr;
+
+    std::unique_ptr<juce::FileChooser> chooser;
+    juce::Rectangle<int> headerArea, dripArea, voicesArea;
+    std::array<juce::Rectangle<int>, 4> panels;
+    juce::Rectangle<float> fftView, dlyView;
+
+    std::array<drool::RandomTable, DroolProcessor::kNumVoices> tables;
+    int tableSeed = -1;
+    std::vector<Particle> particles;
+    std::vector<Ripple> ripples;
+    std::vector<Drip> drips;
+    std::array<float, drool::SpectralFilter::kBands> bandsSmoothed {};
+    double lastTime = 0.0;
+    float clockSec = 0.0f;
+    float seedChangeTime = 0.0f;   // Pop-in-Animation der hängenden Tropfen (auch beim Öffnen)
+    float meterLevel = 0.0f;       // OUT-Tropfen, 0..1
+    std::vector<KnobDrip> knobDrips;
+    std::map<juce::Slider*, float> lastKnobDrip;
+    juce::Rectangle<int> meterArea;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (DroolEditor)
+};

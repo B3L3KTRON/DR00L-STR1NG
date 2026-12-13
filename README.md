@@ -1,1 +1,47 @@
-# DR00L-STR1NG
+# DR00L STR1NG
+
+Algorithmischer 8-Voice-Sampler/Sequencer für macOS – Neubau von Twerks **drool string ukelele** (Max/MSP, 2004, PowerPC).
+JUCE 8 · Standalone + AU + VST3 · Universal Binary (Apple Silicon + Intel) · macOS 11+
+
+## Konzept
+
+8 Sampler-Module spielen deterministische Zufallstabellen (64 Schritte) ab. Jedes Modul hat eine eigene Looplänge (1–64) und eigene Rate → die Loops driften polymetrisch gegeneinander, bleiben aber sample-genau am globalen Tempo.
+
+| Regler | Wirkung |
+|---|---|
+| **Seed** | erzeugt alle 8 Tabellen neu. Gleicher Seed = exakt gleiches Pattern (speicherbar, teilbar) |
+| **Density** | Trigger-Wahrscheinlichkeit pro Step (global × pro Modul) |
+| **Range** | Streuung von Pitch (±12 st), Startpunkt, Panning, Gain, Reverse |
+
+Density/Range skalieren die Tabelle nur – das Pattern bleibt beim Drehen stabil und morpht.
+
+## Signalfluss
+
+```
+8 × Voice (Hermite-Interpolation, AD-Hüllkurve, Declick-Retrigger, Random-Pan)
+   → FFT-Filter (STFT 2048 / Hop 512 · Gate | Freeze · Latenz 2048 Samples, an Host gemeldet)
+   → Seq-Delay (Zeit pro 16tel aus Seed-Tabelle, Tape-Glide, LP + tanh im Feedback)
+   → Master
+```
+
+- **Seq A / Seq B:** 2 × 64-Step-Sequencer. Ziel-Modul wählen → das Modul folgt dem Step-Raster statt dem Zufall (Pitch/Pan usw. bleiben aus der Tabelle). **FREEZE** übernimmt das aktuelle Zufalls-Pattern des Moduls in den Sequencer.
+- **Clock:** im Plugin Host-Sync (PPQ, zustandslos → Loop/Scrub sauber), im Standalone interne Clock.
+- **Samples:** WAV/AIFF/FLAC/…, max. 60 s pro Slot, Drag & Drop auf die Modulzeilen (mehrere Dateien werden verteilt). Laden lock-frei für den Audio-Thread.
+
+## Build
+
+```bash
+cmake -B build -G Xcode            # JUCE wird automatisch geholt
+cmake --build build --config Release
+```
+Lokales JUCE: `-DJUCE_DIR=/pfad/zu/JUCE`. Tests: `-DDROOL_TESTS=ON` → `DroolRenderTest` (Offline-Render, Determinismus, Stress) `DroolSnapshot` (Editor in beiden Looks als PNG) und `DroolVideo` (Animations-Frames, z. B. für Demo-Videos).
+
+## Roadmap
+
+- [x] Phase 1: DSP-Kern, Clock, 8 Module, Seq A/B, FFT-Filter, Seq-Delay, Zwei-Look-Editor (Classic / Experimental)
+- [x] DRIP-Layout + Logo A: Tropfen-Regler, Saiten mit hängenden/fallenden Tropfen, 64-Drop-Sequencer, Stalaktit-Spektrum, Ripple-Delay, tropfende Header-Kante
+- [x] Animationen: Regler tropfen beim Drehen, OUT-Tropfen-Meter, Beat-Puls auf Play, Wackel-Badges, Reseed-Pop-in, wandernder Glanz; Tropfenfarbe Lime→Cyan als Leitfarbe
+- [ ] VST/AU-FX-Bus (Plugin-Hosting als Master-Insert)
+- [ ] Recording / Bounce to WAV
+- [ ] Seed-Morph (zwischen zwei Seeds überblenden), Seed-Undo/-History
+- [ ] MIDI-Learn, Presets
