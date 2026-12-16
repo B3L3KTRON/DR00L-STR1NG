@@ -40,7 +40,7 @@ Lokales JUCE: `-DJUCE_DIR=/pfad/zu/JUCE`. Tests: `-DDROOL_TESTS=ON` → `DroolRe
 
 ## CI
 
-Jeder Push auf `main` baut auf GitHub Actions (aktuelles macOS-Image, Apple Silicon) AU, VST3 und Standalone als Universal Binary, lässt den Render-Test laufen, prüft die Architekturen, validiert das AU mit `auval` und legt die drei Pakete als ZIP-Download an den Lauf.
+Jeder Push auf `main` baut auf GitHub Actions (macOS 15, Intel-Runner) AU, VST3 und Standalone als Universal Binary, lässt den Render-Test laufen, prüft die Architekturen, validiert das AU mit `auval` und legt die drei Pakete als ZIP-Download an den Lauf.
 
 ## Roadmap
 

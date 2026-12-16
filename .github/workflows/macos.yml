@@ -8,7 +8,7 @@ on:
 
 jobs:
   build:
-    runs-on: macos-latest   # Apple Silicon (aktuelles Image)
+    runs-on: macos-15-intel   # Intel-Runner (Apple-Silicon-Runner oft ausgelastet); Universal Binary läuft trotzdem nativ auf M-Macs
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
