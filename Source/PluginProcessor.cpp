@@ -151,6 +151,11 @@ APVTS::ParameterLayout DroolProcessor::createLayout()
         l.add (std::make_unique<AudioParameterChoice> (ParameterID { fpId (i, "mode"), 1 }, nm + "Mode", StringArray { "FREE", "BAR" }, 0));
     }
 
+    l.add (std::make_unique<AudioParameterChoice> (ParameterID { "exp_bars", 1 }, "Export Bars", StringArray { "1 BAR", "2 BARS", "4 BARS", "8 BARS", "16 BARS" }, 2));
+    l.add (std::make_unique<AudioParameterBool>   (ParameterID { "exp_stems", 1 }, "Export Stems", false));
+    l.add (std::make_unique<AudioParameterBool>   (ParameterID { "exp_seamless", 1 }, "Export Seamless", true));
+    l.add (std::make_unique<AudioParameterBool>   (ParameterID { "exp_norm", 1 }, "Export Normalize", false));
+
     return l;
 }
 
@@ -231,6 +236,9 @@ DroolProcessor::~DroolProcessor()
 {
     alive->store (false);
     stopTimer();
+    stopMasterRecording();
+    exportPool.removeAllJobs (true, 30000);
+    writerThread.stopThread (2000);
     for (auto& s : fx)
     {
         const juce::SpinLock::ScopedLockType sl (s.lock);
@@ -257,6 +265,8 @@ void DroolProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     voiceBufs.setSize (kNumVoices * 2, kChunk);
     mixBuf.setSize (2, kChunk);
     fxScratch.setSize (16, kChunk);
+    filesBuf.setSize (2, kChunk);
+    loopBuf.setSize (2, kChunk);
     masterGain.reset (sr, 0.03);
     masterGain.setCurrentAndTargetValue (juce::Decibels::decibelsToGain (pMaster->load()));
 
@@ -340,6 +350,8 @@ void DroolProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiB
     }
 
     const double ppqPerSample = bpm / (60.0 * sr);
+    masterGain.setTargetValue (juce::Decibels::decibelsToGain (pMaster->load(), -60.0f));
+    blockPeak = 0.0f;
 
     // 4) in festen Teilblöcken verarbeiten (beliebige Host-Blockgrößen, keine Allokation)
     for (int start = 0; start < ns; start += kChunk)
@@ -348,20 +360,15 @@ void DroolProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiB
         processChunk (buffer, start, num, ppq + ppqPerSample * start, ppqPerSample, bpm, running);
     }
 
-    // 5) Master + Telemetrie
-    float* L = buffer.getWritePointer (0);
-    float* R = buffer.getWritePointer (1);
-    masterGain.setTargetValue (juce::Decibels::decibelsToGain (pMaster->load(), -60.0f));
-    float peak = 0.0f;
-    for (int i = 0; i < ns; ++i)
+    // 5) Master-Aufnahme (lock-freier FIFO -> Platte) + Telemetrie
     {
-        const float g = masterGain.getNextValue();
-        L[i] *= g;
-        R[i] *= g;
-        peak = juce::jmax (peak, std::abs (L[i]), std::abs (R[i]));
+        const juce::SpinLock::ScopedTryLockType tl (writerLock);
+        if (tl.isLocked() && masterWriter != nullptr && masterWriter->write (buffer.getArrayOfReadPointers(), ns))
+            masterRecSamples.fetch_add (ns, std::memory_order_relaxed);
     }
 
-    uiOutLevel.store (juce::jmax (peak, uiOutLevel.load (std::memory_order_relaxed) * 0.9f), std::memory_order_relaxed);
+    uiOutLevel.store (juce::jmax (blockPeak, uiOutLevel.load (std::memory_order_relaxed) * 0.9f), std::memory_order_relaxed);
+    uiBpm.store (bpm, std::memory_order_relaxed);
     uiPpq.store (ppq, std::memory_order_relaxed);
     uiRunning.store (running, std::memory_order_relaxed);
 
@@ -435,17 +442,27 @@ void DroolProcessor::processChunk (juce::AudioBuffer<float>& buffer, int start, 
         juce::FloatVectorOperations::add (R, vR, num);
     }
 
-    // File-Player
+    // File-Player (eigener Bus -> Stem "FILES")
+    float* fL = filesBuf.getWritePointer (0);
+    float* fR = filesBuf.getWritePointer (1);
+    juce::FloatVectorOperations::clear (fL, num);
+    juce::FloatVectorOperations::clear (fR, num);
     for (int i = 0; i < 2; ++i)
     {
         const auto& f = fpp[(size_t) i];
-        players[(size_t) i].process (L, R, num, ppq, ppqPerSample, running, f.on->load() > 0.5f, f.level->load(),
+        players[(size_t) i].process (fL, fR, num, ppq, ppqPerSample, running, f.on->load() > 0.5f, f.level->load(),
                                      f.pitch->load(), f.start->load(), f.len->load(), (int) f.mode->load());
     }
+    juce::FloatVectorOperations::add (L, fL, num);
+    juce::FloatVectorOperations::add (R, fR, num);
 
     // Looper: Quelle MIX (Snapshot vor den Loopern) oder ein einzelnes Modul
     juce::FloatVectorOperations::copy (mixBuf.getWritePointer (0), L, num);
     juce::FloatVectorOperations::copy (mixBuf.getWritePointer (1), R, num);
+    float* lL = loopBuf.getWritePointer (0);
+    float* lR = loopBuf.getWritePointer (1);
+    juce::FloatVectorOperations::clear (lL, num);
+    juce::FloatVectorOperations::clear (lR, num);
     static constexpr float speeds[] { 0.5f, 1.0f, 2.0f };
     static constexpr int barsTab[] { 1, 2, 4, 8 };
     for (int i = 0; i < 2; ++i)
@@ -454,10 +471,13 @@ void DroolProcessor::processChunk (juce::AudioBuffer<float>& buffer, int start, 
         const int src = (int) lp.src->load();
         const float* inL = src == 0 ? mixBuf.getReadPointer (0) : voiceBufs.getReadPointer ((src - 1) * 2);
         const float* inR = src == 0 ? mixBuf.getReadPointer (1) : voiceBufs.getReadPointer ((src - 1) * 2 + 1);
-        loopers[(size_t) i].process (inL, inR, L, R, num, ppq, ppqPerSample, running, bpm,
+        loopers[(size_t) i].process (inL, inR, lL, lR, num, ppq, ppqPerSample, running, bpm,
                                      barsTab[juce::jlimit (0, 3, (int) lp.bars->load())], lp.level->load(),
                                      speeds[juce::jlimit (0, 2, (int) lp.speed->load())], lp.rev->load() > 0.5f, lp.dub->load() > 0.5f);
     }
+
+    juce::FloatVectorOperations::add (L, lL, num);
+    juce::FloatVectorOperations::add (R, lR, num);
 
     // FX-Kette
     juce::AudioBuffer<float> sub (buffer.getArrayOfWritePointers(), 2, start, num);
@@ -483,6 +503,75 @@ void DroolProcessor::processChunk (juce::AudioBuffer<float>& buffer, int start, 
         juce::FloatVectorOperations::copy (L, fxScratch.getReadPointer (0), num);
         juce::FloatVectorOperations::copy (R, fxScratch.getReadPointer (monoOut ? 0 : 1), num);
     }
+
+    // Master
+    for (int i = 0; i < num; ++i)
+    {
+        const float g = masterGain.getNextValue();
+        L[i] *= g;
+        R[i] *= g;
+        blockPeak = juce::jmax (blockPeak, std::abs (L[i]), std::abs (R[i]));
+    }
+
+    captureChunk (L, R, num, ppq, ppqPerSample, running);
+}
+
+// --- Loop-Capture (Audio-Thread) -------------------------------------------------------------
+
+void DroolProcessor::captureChunk (const float* L, const float* R, int num, double ppq, double ppqPerSample, bool running)
+{
+    int st = expState.load (std::memory_order_acquire);
+    if (st != ExpArmed && st != ExpCapturing) return;
+
+    if (! running)
+    {
+        if (st == ExpCapturing) expState.store (ExpIdle); // Transport gestoppt -> abbrechen
+        return;
+    }
+
+    int i0 = 0;
+    if (st == ExpArmed)
+    {
+        if (capArmTarget < 0.0) capArmTarget = std::ceil (ppq / 4.0 - 1.0e-9) * 4.0; // nächste "1"
+        const double rel = (capArmTarget - ppq) / ppqPerSample;
+        if (rel >= (double) num) return;
+        i0 = juce::jlimit (0, num - 1, (int) std::ceil (rel - 1.0e-6));
+        capPos = 0;
+        expState.store (ExpCapturing);
+    }
+
+    const juce::int64 body = capLen + capTail;
+    const juce::int64 total = body + capLatency;
+
+    for (int i = i0; i < num; ++i, ++capPos)
+    {
+        if (capPos >= total) break;
+
+        // Master liegt um die Latenz (FFT + Plugins) hinter dem Raster -> versetzt einsammeln
+        const juce::int64 m = capPos - capLatency;
+        if (m >= 0 && m < body)
+        {
+            capture.setSample (0, (int) m, L[i]);
+            capture.setSample (1, (int) m, R[i]);
+        }
+
+        if (capStems && capPos < body)
+        {
+            const int idx = (int) capPos;
+            for (int v = 0; v < kNumVoices; ++v)
+            {
+                capture.setSample (2 + v * 2, idx, voiceBufs.getSample (v * 2, i));
+                capture.setSample (3 + v * 2, idx, voiceBufs.getSample (v * 2 + 1, i));
+            }
+            capture.setSample (18, idx, filesBuf.getSample (0, i));
+            capture.setSample (19, idx, filesBuf.getSample (1, i));
+            capture.setSample (20, idx, loopBuf.getSample (0, i));
+            capture.setSample (21, idx, loopBuf.getSample (1, i));
+        }
+    }
+
+    expProgress.store ((float) ((double) capPos / (double) juce::jmax ((juce::int64) 1, total)), std::memory_order_relaxed);
+    if (capPos >= total) expState.store (ExpDone, std::memory_order_release);
 }
 
 // --- Samples & Dateien ----------------------------------------------------------------
@@ -596,6 +685,247 @@ void DroolProcessor::timerCallback()
         toDelete.clear(); // Plugin-Instanzen außerhalb des Locks und des Audio-Threads löschen
     }
     if (fxSwapped) updateLatency();
+
+    if (expState.load (std::memory_order_acquire) == ExpDone)
+    {
+        expState.store (ExpWriting);
+        auto isAlive = alive;
+        exportPool.addJob ([this, isAlive]
+        {
+            if (! isAlive->load()) return;
+            auto result = writeExport();
+            juce::MessageManager::callAsync ([this, isAlive, result]
+            {
+                if (! isAlive->load()) return;
+                lastExportFiles = result.first;
+                exportMessage = result.second;
+                expState.store (ExpIdle);
+                exportGeneration.fetch_add (1);
+            });
+        });
+    }
+}
+
+// --- Recording & Export (Message-Thread / Hintergrund) -------------------------------------------
+
+juce::File DroolProcessor::getExportFolder() const
+{
+    return juce::File::getSpecialLocation (juce::File::userMusicDirectory).getChildFile ("DR00L STR1NG");
+}
+
+namespace
+{
+juce::String nowStamp() { return juce::Time::getCurrentTime().formatted ("%Y-%m-%d %H-%M-%S"); }
+}
+
+bool DroolProcessor::startMasterRecording()
+{
+    if (masterRecActive.load()) return true;
+    auto folder = getExportFolder().getChildFile ("Recordings");
+    folder.createDirectory();
+    const int bpm = juce::roundToInt (uiBpm.load());
+    auto file = folder.getNonexistentChildFile ("DR00L STR1NG Rec " + nowStamp() + " " + juce::String (bpm) + "bpm", ".wav");
+
+    std::unique_ptr<juce::OutputStream> os (file.createOutputStream());
+    if (os == nullptr) { exportMessage = "Kann nicht schreiben: " + file.getFullPathName(); return false; }
+
+    juce::StringPairArray meta;
+    meta.set (juce::WavAudioFormat::bwavDescription, "DR00L STR1NG master recording, " + juce::String (bpm) + " bpm, seed " + juce::String (tablesSeed.load()));
+    meta.set (juce::WavAudioFormat::bwavOriginator, "DR00L STR1NG");
+    juce::WavAudioFormat wav;
+    std::unique_ptr<juce::AudioFormatWriter> w (wav.createWriterFor (os.get(), sr, 2, 24, meta, 0));
+    if (w == nullptr) { exportMessage = "WAV-Writer konnte nicht erstellt werden."; return false; }
+    os.release();
+
+    if (! writerThread.isThreadRunning()) writerThread.startThread();
+    auto threaded = std::make_unique<juce::AudioFormatWriter::ThreadedWriter> (w.release(), writerThread, 1 << 17);
+    masterRecSamples.store (0);
+    {
+        const juce::SpinLock::ScopedLockType sl (writerLock);
+        masterWriter = std::move (threaded);
+    }
+    lastRecording = file;
+    masterRecActive.store (true);
+    exportMessage = juce::String::fromUTF8 ("Aufnahme läuft: ") + file.getFileName();
+    return true;
+}
+
+void DroolProcessor::stopMasterRecording()
+{
+    std::unique_ptr<juce::AudioFormatWriter::ThreadedWriter> old;
+    {
+        const juce::SpinLock::ScopedLockType sl (writerLock);
+        old = std::move (masterWriter);
+    }
+    old.reset(); // schreibt den Rest des FIFOs und schließt die Datei
+    if (masterRecActive.exchange (false))
+    {
+        lastExportFiles = juce::StringArray (lastRecording.getFullPathName());
+        exportMessage = "Gespeichert: " + lastRecording.getFileName();
+        exportGeneration.fetch_add (1);
+    }
+}
+
+double DroolProcessor::estimateTailSeconds() const
+{
+    // längstes Release der aktiven Module + Delay-Fahne bis -60 dB
+    float maxDecay = 0.0f;
+    for (int v = 0; v < kNumVoices; ++v)
+        if (vp[(size_t) v].mute->load() < 0.5f) maxDecay = juce::jmax (maxDecay, vp[(size_t) v].decay->load());
+
+    const double bpm = juce::jmax (20.0, uiBpm.load());
+    const double dlySec = pDlyTime->load() * 60.0 / bpm / 4.0 * 2.0; // x2: Seq-Delay kann bis doppelt lang werden
+    const double fb = juce::jlimit (0.0, 0.97, (double) pDlyFb->load());
+    const double mix = (double) pDlyMix->load();
+    // Wiederholungen, bis das Echo (relativ zum Dry-Signal) unter -60 dB liegt
+    const double repeats = (mix > 0.001 && fb > 0.01) ? juce::jmax (0.0, std::log (0.001 / mix) / std::log (fb)) : 0.0;
+    double tail = maxDecay * 0.001 + repeats * dlySec + 0.25;
+    if (pFftMix->load() > 0.001f && (int) pFftMode->load() == 1) tail += 1.0; // Freeze klingt nach
+    return tail;
+}
+
+bool DroolProcessor::armLoopExport()
+{
+    const int st = expState.load();
+    if (st == ExpArmed || st == ExpCapturing) { cancelLoopExport(); return false; }
+    if (st != ExpIdle) { exportMessage = juce::String::fromUTF8 ("Export wird noch geschrieben …"); return false; }
+
+    static constexpr int barsTab[] { 1, 2, 4, 8, 16 };
+    capBars = barsTab[juce::jlimit (0, 4, (int) apvts.getRawParameterValue ("exp_bars")->load())];
+    capStems = apvts.getRawParameterValue ("exp_stems")->load() > 0.5f;
+    capNorm = apvts.getRawParameterValue ("exp_norm")->load() > 0.5f;
+    const bool seamless = apvts.getRawParameterValue ("exp_seamless")->load() > 0.5f;
+    capBpm = uiBpm.load();
+    capSeed = tablesSeed.load();
+
+    capLen = (int) std::round (capBars * 4.0 * 60.0 / juce::jmax (20.0, capBpm) * sr);
+    capTail = seamless ? juce::jmin (capLen * 2, (int) (estimateTailSeconds() * sr)) : 0;
+    capLatency = getLatencySamples();
+
+    const int channels = capStems ? 22 : 2;
+    const double bytes = (double) channels * (capLen + capTail + capLatency) * sizeof (float);
+    if (bytes > 1.5e9) { exportMessage = juce::String::fromUTF8 ("Zu lang für den Speicher – weniger Takte wählen."); return false; }
+
+    capture.setSize (channels, capLen + capTail + capLatency, false, true, false);
+    capture.clear();
+    capStemNames.clear();
+    for (int v = 0; v < kNumVoices; ++v)
+        capStemNames.add ("M" + juce::String (v + 1) + (slots[(size_t) v].name.isNotEmpty() ? " " + slots[(size_t) v].name : juce::String()));
+    capStemNames.add ("FILES");
+    capStemNames.add ("LOOPERS");
+
+    capArmTarget = -1.0;
+    capPos = 0;
+    expProgress.store (0.0f);
+    exportMessage = juce::String::fromUTF8 ("Wartet auf die nächste 1 …");
+    expState.store (ExpArmed, std::memory_order_release);
+    return true;
+}
+
+void DroolProcessor::cancelLoopExport()
+{
+    int st = expState.load();
+    if (st == ExpArmed || st == ExpCapturing)
+    {
+        expState.store (ExpIdle);
+        exportMessage = "Export abgebrochen.";
+    }
+}
+
+bool DroolProcessor::finishExportNow()
+{
+    if (expState.load() != ExpDone) return false;
+    expState.store (ExpWriting);
+    auto result = writeExport();
+    lastExportFiles = result.first;
+    exportMessage = result.second;
+    expState.store (ExpIdle);
+    exportGeneration.fetch_add (1);
+    return true;
+}
+
+std::pair<juce::StringArray, juce::String> DroolProcessor::writeExport()
+{
+    const int len = capLen, tail = capTail;
+    const int nStereo = capture.getNumChannels() / 2;
+
+    // 1) Nahtlos: Fahne hinter dem Loop-Ende auf den Anfang falten
+    for (int c = 0; c < capture.getNumChannels(); ++c)
+    {
+        float* d = capture.getWritePointer (c);
+        for (int k = 0; k < tail; ++k) d[k % len] += d[len + k];
+    }
+
+    // 2) Normalisieren auf -1 dBFS (gleicher Gain für alle Stems -> Mischung bleibt erhalten)
+    float gain = 1.0f;
+    if (capNorm)
+    {
+        const float pk = juce::jmax (capture.getMagnitude (0, 0, len), capture.getMagnitude (1, 0, len));
+        if (pk > 1.0e-5f) gain = juce::Decibels::decibelsToGain (-1.0f) / pk;
+    }
+
+    // 3) Dateien schreiben (24 Bit, ACID-Tempo + Loop-Punkte -> DAWs erkennen Tempo und Länge)
+    const int bpmI = juce::roundToInt (capBpm);
+    const juce::String base = "DR00L STR1NG " + juce::String (bpmI) + "bpm " + juce::String (capBars) + (capBars == 1 ? "bar" : "bars")
+                              + " seed" + juce::String::formatted ("%05d", capSeed);
+    auto root = getExportFolder().getChildFile ("Loops");
+    auto folder = capStems ? root.getNonexistentChildFile (base + " " + nowStamp(), {}) : root;
+    folder.createDirectory();
+
+    juce::StringPairArray meta;
+    meta.set (juce::WavAudioFormat::acidStretch, "1");
+    meta.set (juce::WavAudioFormat::acidBeats, juce::String (capBars * 4));
+    meta.set (juce::WavAudioFormat::acidNumerator, "4");
+    meta.set (juce::WavAudioFormat::acidDenominator, "4");
+    meta.set (juce::WavAudioFormat::acidTempo, juce::String (capBpm, 3));
+    meta.set ("MidiUnityNote", "60");
+    meta.set ("SamplePeriod", juce::String ((int) (1.0e9 / sr)));
+    meta.set ("NumSampleLoops", "1");
+    meta.set ("Loop0Identifier", "0");
+    meta.set ("Loop0Type", "0");
+    meta.set ("Loop0Start", "0");
+    meta.set ("Loop0End", juce::String (len - 1));
+    meta.set ("Loop0Fraction", "0");
+    meta.set ("Loop0PlayCount", "0");
+    meta.set (juce::WavAudioFormat::bwavOriginator, "DR00L STR1NG");
+    meta.set (juce::WavAudioFormat::bwavDescription, base);
+
+    juce::StringArray written;
+    auto writeStereo = [&] (int pair, const juce::String& name) -> bool
+    {
+        const int c0 = pair * 2;
+        const float pk = juce::jmax (capture.getMagnitude (c0, 0, len), capture.getMagnitude (c0 + 1, 0, len));
+        if (pair > 0 && pk < 1.0e-5f) return false; // stille Stems weglassen
+
+        auto file = capStems ? folder.getChildFile (juce::File::createLegalFileName (name) + ".wav")
+                             : folder.getNonexistentChildFile (base, ".wav");
+        file.deleteFile();
+        std::unique_ptr<juce::OutputStream> os (file.createOutputStream());
+        if (os == nullptr) return false;
+        juce::WavAudioFormat wav;
+        std::unique_ptr<juce::AudioFormatWriter> w (wav.createWriterFor (os.get(), sr, 2, 24, meta, 0));
+        if (w == nullptr) return false;
+        os.release();
+
+        juce::AudioBuffer<float> out (2, len);
+        out.copyFrom (0, 0, capture, c0, 0, len);
+        out.copyFrom (1, 0, capture, c0 + 1, 0, len);
+        out.applyGain (gain);
+        w->writeFromAudioSampleBuffer (out, 0, len);
+        written.add (file.getFullPathName());
+        return true;
+    };
+
+    writeStereo (0, capStems ? "00 MASTER " + base : base);
+    for (int p = 1; p < nStereo; ++p)
+        writeStereo (p, juce::String::formatted ("%02d ", p) + capStemNames[p - 1]);
+
+    const int tailMs = (int) (1000.0 * tail / sr);
+    const auto msg = juce::String (written.size()) + (written.size() == 1 ? " Datei" : " Dateien") + " exportiert"
+                     + (tailMs > 0 ? juce::String::fromUTF8 (" · Fahne ") + juce::String (tailMs) + " ms eingefaltet" : juce::String());
+
+    capture.setSize (2, 1, false, true, false); // Speicher freigeben
+    return { written, msg };
 }
 
 // --- FX-Bus ---------------------------------------------------------------------------

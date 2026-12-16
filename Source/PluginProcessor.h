@@ -108,6 +108,26 @@ public:
     juce::String lastFxError;
     std::function<void()> onFxChanged; // UI-Hook (Message-Thread)
 
+    // Master-Aufnahme (frei, direkt auf Platte)
+    bool startMasterRecording();
+    void stopMasterRecording();
+    bool isMasterRecording() const noexcept { return masterRecActive.load(); }
+    double masterRecSeconds() const noexcept { return (double) masterRecSamples.load() / sr; }
+    juce::File lastRecording;
+
+    // Smarter Loop-Export
+    enum ExportState { ExpIdle = 0, ExpArmed, ExpCapturing, ExpDone, ExpWriting };
+    bool armLoopExport();
+    void cancelLoopExport();
+    int exportState() const noexcept { return expState.load(); }
+    float exportProgress() const noexcept { return expProgress.load(); }
+    juce::StringArray lastExportFiles;   // Message-Thread
+    juce::String exportMessage;          // Message-Thread
+    std::atomic<int> exportGeneration { 0 };
+    juce::File getExportFolder() const;
+    double estimateTailSeconds() const;
+    bool finishExportNow(); // synchron schreiben (Tests / Offline)
+
     juce::AudioProcessorValueTreeState apvts;
     juce::AudioFormatManager formatManager;
     std::array<StepSeq, 2> seqs;
@@ -128,6 +148,8 @@ private:
     void processChunk (juce::AudioBuffer<float>& buffer, int start, int num, double ppq, double ppqPerSample,
                        double bpm, bool running);
     void updateLatency();
+    void captureChunk (const float* L, const float* R, int num, double ppq, double ppqPerSample, bool running);
+    std::pair<juce::StringArray, juce::String> writeExport();
 
     struct Slot
     {
@@ -163,6 +185,7 @@ private:
     juce::AudioBuffer<float> voiceBufs;  // 2 Kanäle pro Modul
     juce::AudioBuffer<float> mixBuf;     // MIX-Snapshot für die Looper
     juce::AudioBuffer<float> fxScratch;  // Plugins mit mehr als 2 Kanälen
+    juce::AudioBuffer<float> filesBuf, loopBuf; // für Stems getrennt
     juce::MidiBuffer fxMidi;
 
     struct VoiceParams
@@ -180,10 +203,30 @@ private:
     std::array<PlayerParams, 2> fpp {};
 
     juce::SmoothedValue<float> masterGain;
+    float blockPeak = 0.0f;
+
+    // Master-Recorder
+    juce::TimeSliceThread writerThread { "DR00L writer" };
+    juce::SpinLock writerLock;
+    std::unique_ptr<juce::AudioFormatWriter::ThreadedWriter> masterWriter;
+    std::atomic<bool> masterRecActive { false };
+    std::atomic<juce::int64> masterRecSamples { 0 };
+
+    // Loop-Capture (Puffer wird beim Scharfschalten im Message-Thread angelegt)
+    juce::AudioBuffer<float> capture;
+    std::atomic<int> expState { ExpIdle };
+    std::atomic<float> expProgress { 0.0f };
+    int capLen = 0, capTail = 0, capLatency = 0, capBars = 4, capSeed = 0;
+    double capBpm = 120.0, capArmTarget = -1.0;
+    bool capStems = false, capNorm = false;
+    juce::int64 capPos = 0;
+    std::atomic<double> uiBpm { 120.0 };
+    juce::StringArray capStemNames;
     double sr = 44100.0;
     int blockSize = 512;
     double internalPpq = 0.0;
     std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>> (true);
+    juce::ThreadPool exportPool { 1 }; // zuletzt deklariert -> wird zuerst beendet
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (DroolProcessor)
 };

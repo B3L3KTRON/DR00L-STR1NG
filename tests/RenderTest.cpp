@@ -141,6 +141,51 @@ static bool featureTests()
         ok = ok && q.getLane (0, DroolProcessor::LanePitch, 5) == -0.5f;
         std::printf ("lanes after state reload: pitch=%.2f\n", q.getLane (0, DroolProcessor::LanePitch, 5));
     }
+    {   // Loop-Export (1 Takt, Stems, nahtlos) + Master-Aufnahme
+        DroolProcessor p;
+        for (int v = 0; v < 8; ++v) p.loadSample (v, makeTestSample (v));
+        set (p, "exp_bars", 0.0f);
+        set (p, "exp_stems", 1.0f);
+        set (p, "exp_seamless", 1.0f);
+        p.setPlayConfigDetails (0, 2, sr, bs);
+        p.prepareToPlay (sr, bs);
+        run (p, 0.5);
+        const double tailSec = p.estimateTailSeconds();
+        p.armLoopExport();
+        const int armed = p.exportState();
+        p.startMasterRecording();
+        run (p, 9.0);                                   // wartet bis Takt 2 (2 s), 1 Takt + Fahne (max. 2 Takte) + Latenz
+        p.stopMasterRecording();
+        const juce::File recFile = p.lastRecording;
+        const int st = p.exportState();
+        const bool wrote = p.finishExportNow();
+        const auto files = p.lastExportFiles;
+        std::printf ("export: armed=%d state=%d wrote=%d files=%d tail=%.2fs  msg=%s\n", armed, st, (int) wrote, files.size(),
+                     tailSec, p.exportMessage.toRawUTF8());
+
+        juce::AudioFormatManager fm;
+        fm.registerBasicFormats();
+        bool exportOk = wrote && files.size() >= 9; // Master + 8 Module (FILES/LOOPERS still -> weggelassen)
+        if (exportOk)
+        {
+            std::unique_ptr<juce::AudioFormatReader> r (fm.createReaderFor (juce::File (files[0])));
+            const juce::int64 expected = (juce::int64) std::round (4.0 * 60.0 / 120.0 * sr);
+            const auto tempo = r->metadataValues.getValue (juce::WavAudioFormat::acidTempo, "?");
+            const auto beats = r->metadataValues.getValue (juce::WavAudioFormat::acidBeats, "?");
+            const auto loopEnd = r->metadataValues.getValue ("Loop0End", "?");
+            juce::AudioBuffer<float> b (2, (int) r->lengthInSamples);
+            r->read (&b, 0, (int) r->lengthInSamples, 0, true, true);
+            const float startLevel = b.getRMSLevel (0, 0, 2400); // erste 50 ms: hier liegt die eingefaltete Fahne
+            std::printf ("  master: %s  len=%lld (soll %lld)  acid tempo=%s beats=%s loopEnd=%s  RMS Anfang=%.1f dB\n",
+                         juce::File (files[0]).getFileName().toRawUTF8(), (long long) r->lengthInSamples, (long long) expected,
+                         tempo.toRawUTF8(), beats.toRawUTF8(), loopEnd.toRawUTF8(), juce::Decibels::gainToDecibels (startLevel));
+            exportOk = r->lengthInSamples == expected && tempo.getDoubleValue() > 119.9 && beats == "4";
+        }
+        std::unique_ptr<juce::AudioFormatReader> rr (fm.createReaderFor (recFile));
+        const double recSec = rr != nullptr ? (double) rr->lengthInSamples / sr : 0.0;
+        std::printf ("  master recording: %s  %.2f s (soll ~9.0)\n", recFile.getFileName().toRawUTF8(), recSec);
+        ok = ok && armed == DroolProcessor::ExpArmed && exportOk && std::abs (recSec - 9.0) < 0.05;
+    }
     return ok;
 }
 

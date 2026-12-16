@@ -217,6 +217,37 @@ void DropPlayButton::paintButton (juce::Graphics& g, bool over, bool)
 }
 
 // ============================================================================
+// Ziehen-Chip
+// ============================================================================
+
+void DragChip::paint (juce::Graphics& g)
+{
+    const auto b = getLocalBounds().toFloat().reduced (0.5f);
+    const auto p = DroolLook::dropRect (b);
+    if (files.isEmpty())
+    {
+        g.setColour (look.dim.withAlpha (0.6f));
+        g.strokePath (p, juce::PathStrokeType (1.0f));
+        g.setColour (look.dim);
+        g.setFont (juce::Font (juce::FontOptions (juce::Font::getDefaultMonospacedFontName(), 11.0f, juce::Font::plain)));
+        g.drawText ("noch kein Export", b, juce::Justification::centred);
+        return;
+    }
+    g.setGradientFill (juce::ColourGradient (look.liquidAt (0.0f), b.getTopLeft(), look.liquidAt (1.0f), b.getTopRight(), false));
+    g.fillPath (p);
+    if (glow > 0.01f)
+    {
+        g.setColour (juce::Colours::white.withAlpha (0.5f * glow));
+        g.fillPath (p);
+    }
+    drop::fill (g, { b.getX() + 12.0f, b.getCentreY() + 2.0f }, 4.0f, 8.0f, juce::MathConstants<float>::pi, look.bg, 0.0f);
+    g.setColour (look.bg);
+    g.setFont (juce::Font (juce::FontOptions (juce::Font::getDefaultMonospacedFontName(), 11.0f, juce::Font::bold)));
+    const auto txt = files.size() == 1 ? juce::String::fromUTF8 ("ZIEHEN \xc2\xb7 WAV") : juce::String::fromUTF8 ("ZIEHEN \xc2\xb7 ") + juce::String (files.size()) + " WAVS";
+    g.drawText (txt, b.withTrimmedLeft (22), juce::Justification::centred);
+}
+
+// ============================================================================
 // StepGrid: 64 Tropfen, 16 x 4
 // ============================================================================
 
@@ -502,6 +533,31 @@ DroolEditor::DroolEditor (DroolProcessor& p) : AudioProcessorEditor (&p), proc (
     proc.onFxChanged = [sp = juce::Component::SafePointer<DroolEditor> (this)] { if (sp != nullptr) sp->refreshFxUI(); };
     refreshFxUI();
 
+    // --- Recording & Export -----------------------------------------------------------
+    recButton.setTooltip (juce::String::fromUTF8 ("Master-Aufnahme: nimmt frei auf, was rauskommt (24-Bit-WAV in ~/Music/DR00L STR1NG/Recordings)"));
+    recButton.onClick = [this]
+    {
+        if (proc.isMasterRecording()) proc.stopMasterRecording();
+        else proc.startMasterRecording();
+    };
+    expButton.setTooltip (juce::String::fromUTF8 ("Loop-Export: startet auf der nächsten 1, nimmt exakt die gewählten Takte auf, "
+                                                  "faltet Delay-/Release-Fahnen nahtlos ein und schreibt Tempo + Loop-Punkte in die WAV"));
+    expButton.onClick = [this] { proc.armLoopExport(); };
+    expBars.addItemList ({ "1 BAR", "2 BARS", "4 BARS", "8 BARS", "16 BARS" }, 1);
+    expBarsAtt = std::make_unique<ComboAtt> (proc.apvts, "exp_bars", expBars);
+    for (auto* b : { &expStems, &expSeamless, &expNorm }) b->setClickingTogglesState (true);
+    expStems.setTooltip (juce::String::fromUTF8 ("Zusätzlich jede Spur einzeln: M1–M8 (trocken), FILES, LOOPERS"));
+    expSeamless.setTooltip (juce::String::fromUTF8 ("Nahtloser Loop: die Fahne hinter dem Loop-Ende wird auf den Anfang gefaltet"));
+    expNorm.setTooltip (juce::String::fromUTF8 ("Auf -1 dBFS normalisieren (gleicher Gain für alle Stems)"));
+    expStemsAtt    = std::make_unique<ButtonAtt> (proc.apvts, "exp_stems", expStems);
+    expSeamlessAtt = std::make_unique<ButtonAtt> (proc.apvts, "exp_seamless", expSeamless);
+    expNormAtt     = std::make_unique<ButtonAtt> (proc.apvts, "exp_norm", expNorm);
+    chip.setTooltip (juce::String::fromUTF8 ("Ziehen: Datei(en) direkt in die DAW  ·  Klick: im Finder zeigen"));
+    for (auto* c : std::initializer_list<juce::Component*> { &recButton, &expButton, &expBars, &expStems, &expSeamless, &expNorm, &chip })
+        addAndMakeVisible (c);
+    lastExportGen = proc.exportGeneration.load();
+    chip.files = proc.lastExportFiles;
+
     // Drip-Kante unter dem Header: feste Positionen, lebendige Längen
     juce::Random rng (2537);
     for (int i = 0; i < 17; ++i)
@@ -542,6 +598,9 @@ void DroolEditor::applyTheme()
     for (auto& L : loopUI) L.rec.setColour (juce::TextButton::buttonOnColourId, look.alert);
     for (auto& X : fxUI) X.byp.setColour (juce::TextButton::buttonOnColourId, look.alert);
     scanButton.setColour (juce::TextButton::textColourOffId, look.accent2);
+    recButton.setColour (juce::TextButton::buttonOnColourId, look.alert);
+    expButton.setColour (juce::TextButton::buttonOnColourId, look.accent2);
+    chip.repaint();
     scanButton.setColour (juce::TextButton::buttonColourId, look.bg);
     sendLookAndFeelChange();
     repaint();
@@ -770,6 +829,40 @@ void DroolEditor::tick (float dt)
         loopUI[(size_t) i].rec.setButtonText (juce::String::fromUTF8 (recText[st]));
         loopUI[(size_t) i].rec.setToggleState (st == 1 || st == 2, juce::dontSendNotification);
     }
+    // Recording & Export
+    {
+        const bool rec = proc.isMasterRecording();
+        recButton.setToggleState (rec, juce::dontSendNotification);
+        if (rec)
+        {
+            const int secs = (int) proc.masterRecSeconds();
+            recButton.setButtonText (juce::String::fromUTF8 ("\xe2\x97\x8f ") + juce::String::formatted ("%02d:%02d", secs / 60, secs % 60));
+        }
+        else
+            recButton.setButtonText (juce::String::fromUTF8 ("\xe2\x97\x8f REC"));
+
+        const int es = proc.exportState();
+        juce::String et = "EXPORT LOOP";
+        if (es == DroolProcessor::ExpArmed)          et = std::fmod (clockSec, 0.6f) < 0.3f ? "WARTE AUF 1" : "";
+        else if (es == DroolProcessor::ExpCapturing) et = juce::String::fromUTF8 ("\xe2\x97\x8f ") + juce::String (juce::roundToInt (proc.exportProgress() * 100.0f)) + " %";
+        else if (es >= DroolProcessor::ExpDone)      et = "SCHREIBE ...";
+        expButton.setButtonText (et);
+        expButton.setToggleState (es == DroolProcessor::ExpArmed || es == DroolProcessor::ExpCapturing, juce::dontSendNotification);
+
+        const int gen = proc.exportGeneration.load();
+        if (gen != lastExportGen)
+        {
+            lastExportGen = gen;
+            chip.files = proc.lastExportFiles;
+            chip.glow = 1.0f;
+        }
+        chip.glow *= std::exp (-dt * 3.0f);
+        chip.setTooltip (proc.exportMessage.isNotEmpty() ? proc.exportMessage
+                                                         : juce::String::fromUTF8 ("Ziehen: Datei(en) direkt in die DAW  ·  Klick: im Finder zeigen"));
+        if (chip.glow > 0.01f) chip.repaint();
+        repaint (tabStrip);
+    }
+
     peakTimer += dt;
     if (page == 1 && peakTimer > 0.15f)
     {
@@ -796,6 +889,24 @@ void DroolEditor::tick (float dt)
 void DroolEditor::paint (juce::Graphics& g)
 {
     g.fillAll (look.bg);
+
+    // Tab-Leiste: Aufnahmezeit-Hinweis, Export-Label, Fortschritt als Flüssigkeitslinie
+    g.setFont (mono (11.0f, true));
+    g.setColour (look.dim);
+    g.drawText ("LOOP EXPORT", expLabelArea, juce::Justification::centredRight);
+    if (proc.exportState() == DroolProcessor::ExpCapturing)
+    {
+        const auto eb = expButton.getBounds().toFloat();
+        const float w = eb.getWidth() * proc.exportProgress();
+        g.setGradientFill (juce::ColourGradient (look.liquidAt (0.0f), eb.getX(), 0.0f, look.liquidAt (1.0f), eb.getRight(), 0.0f, false));
+        g.fillRoundedRectangle (eb.getX(), eb.getBottom() + 2.0f, w, 2.0f, 1.0f);
+    }
+    if (proc.exportMessage.isNotEmpty())
+    {
+        g.setFont (mono (10.0f));
+        g.setColour (look.dim);
+        g.drawText (proc.exportMessage, recTimeArea, juce::Justification::centredLeft, true);
+    }
     paintPanels (g);
     paintVoices (g);
     paintHeader (g);
@@ -1349,9 +1460,26 @@ void DroolEditor::resized()
     tabStrip = area.removeFromTop (30);
     {
         auto t = tabStrip.reduced (16, 4).withTrimmedTop (4);
-        pageButtons[0].setBounds (t.removeFromLeft (170));
+        pageButtons[0].setBounds (t.removeFromLeft (150));
         t.removeFromLeft (6);
-        pageButtons[1].setBounds (t.removeFromLeft (200));
+        pageButtons[1].setBounds (t.removeFromLeft (178));
+        t.removeFromLeft (12);
+        recButton.setBounds (t.removeFromLeft (82));
+        t.removeFromLeft (8);
+        chip.setBounds (t.removeFromRight (150));
+        t.removeFromRight (6);
+        expButton.setBounds (t.removeFromRight (112));
+        t.removeFromRight (5);
+        expNorm.setBounds (t.removeFromRight (52));
+        t.removeFromRight (5);
+        expSeamless.setBounds (t.removeFromRight (84));
+        t.removeFromRight (5);
+        expStems.setBounds (t.removeFromRight (62));
+        t.removeFromRight (5);
+        expBars.setBounds (t.removeFromRight (84));
+        t.removeFromRight (6);
+        expLabelArea = t.removeFromRight (84);
+        recTimeArea = t;
     }
 
     // Header rechts -> links

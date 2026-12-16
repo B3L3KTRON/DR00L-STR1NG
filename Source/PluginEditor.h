@@ -138,6 +138,32 @@ private:
     std::function<void()> onClosed;
 };
 
+// Ziehen-Chip: der letzte Export als Tropfen-Pille. Ziehen = Datei(en) in die DAW, Klick = im Finder zeigen.
+class DragChip : public juce::Component, public juce::SettableTooltipClient
+{
+public:
+    explicit DragChip (DroolLook& l) : look (l) {}
+    juce::StringArray files;
+    float glow = 0.0f;
+    void paint (juce::Graphics&) override;
+    void mouseDrag (const juce::MouseEvent& e) override
+    {
+        if (! files.isEmpty() && e.getDistanceFromDragStart() > 4 && ! dragging)
+        {
+            dragging = true;
+            juce::DragAndDropContainer::performExternalDragDropOfFiles (files, false, this, [this] { dragging = false; });
+        }
+    }
+    void mouseUp (const juce::MouseEvent& e) override
+    {
+        if (! files.isEmpty() && e.getDistanceFromDragStart() <= 4) juce::File (files[0]).revealToUser();
+        dragging = false;
+    }
+private:
+    DroolLook& look;
+    bool dragging = false;
+};
+
 class DroolEditor : public juce::AudioProcessorEditor,
                     public juce::FileDragAndDropTarget,
                     private juce::Slider::Listener,
@@ -291,6 +317,16 @@ private:
     };
     std::array<FxUI, DroolProcessor::kNumFxSlots> fxUI;
     juce::TextButton scanButton { "SCAN PLUGINS" };
+
+    // Recording & Export (Tab-Leiste rechts)
+    juce::TextButton recButton { "REC" }, expButton { "EXPORT LOOP" };
+    juce::TextButton expStems { "STEMS" }, expSeamless { "SEAMLESS" }, expNorm { "NORM" };
+    juce::ComboBox expBars;
+    std::unique_ptr<ComboAtt> expBarsAtt;
+    std::unique_ptr<ButtonAtt> expStemsAtt, expSeamlessAtt, expNormAtt;
+    DragChip chip { look };
+    int lastExportGen = 0;
+    juce::Rectangle<int> recTimeArea, expLabelArea;
     std::unique_ptr<ScanWindow> scanWindow;
     float peakTimer = 0.0f;
     std::vector<Particle> particles;
