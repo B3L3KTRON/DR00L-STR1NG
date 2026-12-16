@@ -59,3 +59,19 @@ jobs:
         with:
           name: DR00L-STR1NG-macOS-${{ github.sha }}
           path: dist/*.zip
+
+  linux-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Abhängigkeiten
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libasound2-dev libfreetype6-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxext-dev libxcomposite-dev libfontconfig1-dev
+      - name: Build VST3 + Render-Test
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DDROOL_TESTS=ON
+          cmake --build build --target DR00LSTR1NG_VST3 DroolRenderTest --parallel 4
+      - name: Render-Test
+        run: ./build/DroolRenderTest_artefacts/Release/DroolRenderTest
