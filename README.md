@@ -32,6 +32,12 @@ Density/Range skalieren die Tabelle nur – das Pattern bleibt beim Drehen stabi
 
 ## Build
 
+### Ein-Klick: Mac-Builder
+
+Im Finder **`Build DR00L STR1NG.command`** doppelklicken. Der Builder prüft Compiler und CMake (holt fehlendes selbst), baut AU + VST3 + App, installiert alles, validiert das AU mit `auval` und startet die App. Braucht **keine Xcode-App**, nur die Command Line Tools (`xcode-select --install`). Optionen im Terminal: `--universal` (Apple Silicon + Intel), `--clean`.
+
+### Manuell
+
 ```bash
 cmake -B build -G Xcode            # JUCE wird automatisch geholt
 cmake --build build --config Release
