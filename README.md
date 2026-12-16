@@ -1,5 +1,7 @@
 # DR00L STR1NG
 
+![macOS Build](https://github.com/B3L3KTRON/DR00L-STR1NG/actions/workflows/macos.yml/badge.svg)
+
 Algorithmischer 8-Voice-Sampler/Sequencer für macOS – Neubau von Twerks **drool string ukelele** (Max/MSP, 2004, PowerPC).
 JUCE 8 · Standalone + AU + VST3 · Universal Binary (Apple Silicon + Intel) · macOS 11+
 
@@ -35,6 +37,10 @@ cmake -B build -G Xcode            # JUCE wird automatisch geholt
 cmake --build build --config Release
 ```
 Lokales JUCE: `-DJUCE_DIR=/pfad/zu/JUCE`. Tests: `-DDROOL_TESTS=ON` → `DroolRenderTest` (Offline-Render, Determinismus, Stress) `DroolSnapshot` (Editor in beiden Looks als PNG) und `DroolVideo` (Animations-Frames, z. B. für Demo-Videos).
+
+## CI
+
+Jeder Push auf `main` baut auf GitHub Actions (macOS 14, Apple Silicon) AU, VST3 und Standalone als Universal Binary, lässt den Render-Test laufen, prüft die Architekturen, validiert das AU mit `auval` und legt die drei Pakete als ZIP-Download an den Lauf.
 
 ## Roadmap
 

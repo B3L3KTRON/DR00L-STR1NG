@@ -1,0 +1,61 @@
+name: macOS Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14   # Apple Silicon
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: JUCE-Cache
+        uses: actions/cache@v4
+        with:
+          path: build/_deps
+          key: juce-8.0.4-${{ runner.os }}-${{ hashFiles('CMakeLists.txt') }}
+
+      - name: Configure (Xcode, Universal Binary)
+        run: |
+          cmake -B build -G Xcode \
+            -DDROOL_TESTS=ON \
+            -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY="-"
+
+      - name: Build AU + VST3 + Standalone
+        run: cmake --build build --config Release --target DR00LSTR1NG_All --parallel -- -quiet
+
+      - name: Build + Run Render-Test
+        run: |
+          cmake --build build --config Release --target DroolRenderTest --parallel -- -quiet
+          ./build/DroolRenderTest_artefacts/Release/DroolRenderTest
+
+      - name: Architekturen prüfen
+        run: |
+          A=build/DR00LSTR1NG_artefacts/Release
+          lipo -info "$A/AU/DR00L STR1NG.component/Contents/MacOS/DR00L STR1NG"
+          lipo -info "$A/VST3/DR00L STR1NG.vst3/Contents/MacOS/DR00L STR1NG"
+          lipo -info "$A/Standalone/DR00L STR1NG.app/Contents/MacOS/DR00L STR1NG"
+
+      - name: AU-Validierung (auval)
+        run: |
+          killall -9 AudioComponentRegistrar || true
+          auval -a | grep -i B3LK || true
+          auval -strict -v aumu Dr0l B3LK
+
+      - name: Pakete schnüren
+        run: |
+          A=build/DR00LSTR1NG_artefacts/Release
+          mkdir -p dist
+          ditto -c -k --keepParent "$A/AU/DR00L STR1NG.component" "dist/DR00L-STR1NG-AU.zip"
+          ditto -c -k --keepParent "$A/VST3/DR00L STR1NG.vst3"      "dist/DR00L-STR1NG-VST3.zip"
+          ditto -c -k --keepParent "$A/Standalone/DR00L STR1NG.app" "dist/DR00L-STR1NG-App.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DR00L-STR1NG-macOS-${{ github.sha }}
+          path: dist/*.zip
