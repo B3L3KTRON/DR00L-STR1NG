@@ -36,6 +36,11 @@ int main (int argc, char** argv)
     if (auto* t = p.apvts.getParameter ("seqA_target")) t->setValueNotifyingHost (t->convertTo0to1 (3.0f));
     if (auto* fm = p.apvts.getParameter ("fft_mix")) fm->setValueNotifyingHost (0.3f);
     p.freezeToSeq (0);
+    p.loadFile (0, makeTestSample (2));
+    if (auto* on = p.apvts.getParameter ("fpA_on")) on->setValueNotifyingHost (1.0f);
+    if (auto* st = p.apvts.getParameter ("fpA_start")) st->setValueNotifyingHost (0.15f);
+    if (auto* ln = p.apvts.getParameter ("fpA_len")) ln->setValueNotifyingHost (0.5f);
+    if (auto* b = p.apvts.getParameter ("lpA_bars")) b->setValueNotifyingHost (0.0f);
 
     const double sr = 48000.0;
     const int bs = 960; // 20 ms
@@ -55,7 +60,10 @@ int main (int argc, char** argv)
         }
     };
 
-    runFor (3.03);
+    runFor (0.1);
+    p.looperRecord (0);
+    p.looperRecord (1);
+    runFor (2.93);
     for (int i = 0; i < 2; ++i)
     {
         auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 1.0f);
@@ -69,6 +77,23 @@ int main (int argc, char** argv)
                 { b->onClick(); break; }
         runFor (0.41);
     }
+    // Seite 2 (Looper A spielt schon, Looper B nimmt gerade auf) und Tabellen-Ansicht
+    runFor (1.2);
+    ed->showPage (1);
+    runFor (0.3);
+    auto shot = [&] (const char* name)
+    {
+        auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 1.0f);
+        juce::PNGImageFormat png;
+        auto f = outDir.getChildFile (name);
+        f.deleteFile();
+        if (auto os = f.createOutputStream()) png.writeImageToStream (img, *os);
+    };
+    shot ("drip_page2.png");
+    ed->showPage (0);
+    ed->showLane (1); // PITCH
+    runFor (0.2);
+    shot ("drip_lanes.png");
     ed.reset();
     return 0;
 }

@@ -20,6 +20,13 @@ Density/Range skalieren die Tabelle nur – das Pattern bleibt beim Drehen stabi
 ## Signalfluss
 
 ```
+8 Module ─┐
+2 File-Player ─┼─> MIX ─> 2 Looper (Quelle MIX oder M1–M8) ─> FFT-Filter ─> Seq-Delay ─> FX-Bus (4 Plugins) ─> Master
+```
+
+Details der Bausteine:
+
+```
 8 × Voice (Hermite-Interpolation, AD-Hüllkurve, Declick-Retrigger, Random-Pan)
    → FFT-Filter (STFT 2048 / Hop 512 · Gate | Freeze · Latenz 2048 Samples, an Host gemeldet)
    → Seq-Delay (Zeit pro 16tel aus Seed-Tabelle, Tape-Glide, LP + tanh im Feedback)
@@ -53,7 +60,10 @@ Jeder Push auf `main` baut auf GitHub Actions (macOS 15, Intel-Runner) AU, VST3 
 - [x] Phase 1: DSP-Kern, Clock, 8 Module, Seq A/B, FFT-Filter, Seq-Delay, Zwei-Look-Editor (Classic / Experimental)
 - [x] DRIP-Layout + Logo A: Tropfen-Regler, Saiten mit hängenden/fallenden Tropfen, 64-Drop-Sequencer, Stalaktit-Spektrum, Ripple-Delay, tropfende Header-Kante
 - [x] Animationen: Regler tropfen beim Drehen, OUT-Tropfen-Meter, Beat-Puls auf Play, Wackel-Badges, Reseed-Pop-in, wandernder Glanz; Tropfenfarbe Lime→Cyan als Leitfarbe
-- [ ] VST/AU-FX-Bus (Plugin-Hosting als Master-Insert)
+- [x] Zeichenbare Zufallstabellen: Lanes CHANCE, PITCH, START, PAN, LEVEL, REV direkt auf den Saiten bemalen (wird gespeichert; neuer Seed = neue Tabellen)
+- [x] 2 Looper: taktgenaue Aufnahme ab der nächsten 1 (1/2/4/8 Takte), Quelle MIX oder einzelnes Modul, DUB, REV, x1/2–x2, Clear
+- [x] 2 File-Player: lange Dateien (bis 10 Min.), Start/Länge/Pitch/Level, FREE oder BAR-Retrigger
+- [x] FX-Bus: 4 Slots für VST3/AU-Effekte, Plugin-Scanner, Editor-Fenster, Bypass, Latenzausgleich, wird mit dem Projekt gespeichert
 - [ ] Recording / Bounce to WAV
 - [ ] Seed-Morph (zwischen zwei Seeds überblenden), Seed-Undo/-History
 - [ ] MIDI-Learn, Presets

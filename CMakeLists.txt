@@ -42,11 +42,15 @@ target_sources(DR00LSTR1NG PRIVATE
 
 target_include_directories(DR00LSTR1NG PRIVATE Source)
 
+# Plugin-Hosting für den FX-Bus (VST3 überall, AU auf macOS)
+set(DROOL_HOST_DEFS JUCE_PLUGINHOST_VST3=1 JUCE_PLUGINHOST_LV2=0 $<$<PLATFORM_ID:Darwin>:JUCE_PLUGINHOST_AU=1>)
+
 target_compile_definitions(DR00LSTR1NG PUBLIC
     JUCE_WEB_BROWSER=0
     JUCE_USE_CURL=0
     JUCE_VST3_CAN_REPLACE_VST2=0
-    JUCE_DISPLAY_SPLASH_SCREEN=0)
+    JUCE_DISPLAY_SPLASH_SCREEN=0
+    ${DROOL_HOST_DEFS})
 
 target_link_libraries(DR00LSTR1NG
     PRIVATE
@@ -66,16 +70,16 @@ if(DROOL_TESTS)
         tests/RenderTest.cpp
         Source/PluginProcessor.cpp
         Source/PluginEditor.cpp)
-    target_compile_definitions(DroolRenderTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+    target_compile_definitions(DroolRenderTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 ${DROOL_HOST_DEFS})
     target_link_libraries(DroolRenderTest PRIVATE
         juce::juce_audio_utils juce::juce_audio_formats juce::juce_dsp
         juce::juce_recommended_config_flags)
     juce_add_console_app(DroolSnapshot PRODUCT_NAME "DroolSnapshot")
     target_sources(DroolSnapshot PRIVATE tests/Snapshot.cpp Source/PluginProcessor.cpp Source/PluginEditor.cpp)
-    target_compile_definitions(DroolSnapshot PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+    target_compile_definitions(DroolSnapshot PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 ${DROOL_HOST_DEFS})
     target_link_libraries(DroolSnapshot PRIVATE juce::juce_audio_utils juce::juce_audio_formats juce::juce_dsp juce::juce_recommended_config_flags)
     juce_add_console_app(DroolVideo PRODUCT_NAME "DroolVideo")
     target_sources(DroolVideo PRIVATE tests/Video.cpp Source/PluginProcessor.cpp Source/PluginEditor.cpp)
-    target_compile_definitions(DroolVideo PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+    target_compile_definitions(DroolVideo PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 ${DROOL_HOST_DEFS})
     target_link_libraries(DroolVideo PRIVATE juce::juce_audio_utils juce::juce_audio_formats juce::juce_dsp juce::juce_recommended_config_flags)
 endif()

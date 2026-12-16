@@ -382,6 +382,126 @@ DroolEditor::DroolEditor (DroolProcessor& p) : AudioProcessorEditor (&p), proc (
     kDlySeq  = &makeKnob ("dly_seq", "SEQ");
     kDlyMix  = &makeKnob ("dly_mix", "MIX");
 
+    // --- Tabellen-Lanes --------------------------------------------------------------
+    static const char* laneNames[] { "DROPS", "CHANCE", "PITCH", "START", "PAN", "LEVEL", "REV" };
+    for (int i = 0; i < (int) laneButtons.size(); ++i)
+    {
+        auto& b = laneButtons[(size_t) i];
+        b.setButtonText (laneNames[i]);
+        b.setRadioGroupId (4711);
+        b.setClickingTogglesState (true);
+        b.setTooltip (i == 0 ? "Saiten mit Tropfen" : "Zufallstabelle zeichnen: auf die Saiten malen");
+        b.onClick = [this, i] { if (laneButtons[(size_t) i].getToggleState()) showLane (i - 1); };
+        addAndMakeVisible (b);
+    }
+    laneButtons[0].setToggleState (true, juce::dontSendNotification);
+    for (int v = 0; v < DroolProcessor::kNumVoices; ++v)
+    {
+        laneEditors[(size_t) v].onDraw = [this, v] (juce::Point<float> pt) { drawLane (v, pt); };
+        addChildComponent (laneEditors[(size_t) v]);
+    }
+
+    // --- Seiten unten -------------------------------------------------------------------
+    static const char* pageNames[] { "SEQ \xc2\xb7 FFT \xc2\xb7 DELAY", "LOOP \xc2\xb7 FILES \xc2\xb7 FX BUS" };
+    for (int i = 0; i < 2; ++i)
+    {
+        auto& b = pageButtons[(size_t) i];
+        b.setButtonText (juce::String::fromUTF8 (pageNames[i]));
+        b.setRadioGroupId (4712);
+        b.setClickingTogglesState (true);
+        b.onClick = [this, i] { if (pageButtons[(size_t) i].getToggleState()) showPage (i); };
+        addAndMakeVisible (b);
+    }
+    pageButtons[0].setToggleState (true, juce::dontSendNotification);
+
+    page0 = { gridA.get(), gridB.get(), &seqTarget[0], &seqTarget[1], &freeze[0], &freeze[1], &fftMode };
+    for (auto* k : { seqLen[0], seqLen[1], kFftThresh, kFftJitter, kFftMix, kDlyTime, kDlyFb, kDlyTone, kDlySeq, kDlyMix })
+    {
+        page0.push_back (&k->slider);
+        page0.push_back (&k->label);
+    }
+
+    // --- Looper -----------------------------------------------------------------------
+    for (int i = 0; i < 2; ++i)
+    {
+        auto& L = loopUI[(size_t) i];
+        const juce::String pre = i == 0 ? "lpA_" : "lpB_";
+        L.src.addItem ("MIX", 1);
+        for (int v = 0; v < DroolProcessor::kNumVoices; ++v) L.src.addItem ("M" + juce::String (v + 1), v + 2);
+        L.bars.addItemList ({ "1 BAR", "2 BARS", "4 BARS", "8 BARS" }, 1);
+        L.speed.addItemList ({ "x1/2", "x1", "x2" }, 1);
+        L.src.setTooltip ("Quelle: MIX (alle Module + Files) oder ein einzelnes Modul");
+        L.srcAtt   = std::make_unique<ComboAtt> (proc.apvts, pre + "src", L.src);
+        L.barsAtt  = std::make_unique<ComboAtt> (proc.apvts, pre + "bars", L.bars);
+        L.speedAtt = std::make_unique<ComboAtt> (proc.apvts, pre + "speed", L.speed);
+        L.dub.setClickingTogglesState (true);
+        L.rev.setClickingTogglesState (true);
+        L.dubAtt = std::make_unique<ButtonAtt> (proc.apvts, pre + "dub", L.dub);
+        L.revAtt = std::make_unique<ButtonAtt> (proc.apvts, pre + "rev", L.rev);
+        L.rec.setTooltip (juce::String::fromUTF8 ("Aufnahme startet auf der nächsten 1 und läuft exakt die gewählten Takte"));
+        L.rec.onClick = [this, i] { proc.looperRecord (i); };
+        L.clear.onClick = [this, i] { proc.looperClear (i); };
+        L.level = &makeKnob (pre + "level", "LEVEL");
+        for (auto* c : std::initializer_list<juce::Component*> { &L.rec, &L.dub, &L.rev, &L.clear, &L.src, &L.bars, &L.speed })
+        {
+            addAndMakeVisible (c);
+            page1.push_back (c);
+        }
+        page1.push_back (&L.level->slider);
+        page1.push_back (&L.level->label);
+    }
+
+    // --- File-Player --------------------------------------------------------------------
+    for (int i = 0; i < 2; ++i)
+    {
+        auto& F = fileUI[(size_t) i];
+        const juce::String pre = i == 0 ? "fpA_" : "fpB_";
+        F.load.setTooltip ("Datei laden (oder auf den Player ziehen)");
+        F.load.onClick = [this, i] { chooseFile (i); };
+        F.on.setClickingTogglesState (true);
+        F.onAtt = std::make_unique<ButtonAtt> (proc.apvts, pre + "on", F.on);
+        F.mode.addItemList ({ "FREE", "BAR" }, 1);
+        F.mode.setTooltip (juce::String::fromUTF8 ("FREE: läuft durch  |  BAR: springt auf jeder 1 an den Bereichsanfang"));
+        F.modeAtt = std::make_unique<ComboAtt> (proc.apvts, pre + "mode", F.mode);
+        F.knobs = { &makeKnob (pre + "start", "START"), &makeKnob (pre + "len", "LEN"),
+                    &makeKnob (pre + "pitch", "PITCH"), &makeKnob (pre + "level", "LEVEL") };
+        for (auto* c : std::initializer_list<juce::Component*> { &F.load, &F.on, &F.mode })
+        {
+            addAndMakeVisible (c);
+            page1.push_back (c);
+        }
+        for (auto* k : F.knobs) { page1.push_back (&k->slider); page1.push_back (&k->label); }
+    }
+
+    // --- FX-Bus --------------------------------------------------------------------------
+    for (int sIdx = 0; sIdx < DroolProcessor::kNumFxSlots; ++sIdx)
+    {
+        auto& X = fxUI[(size_t) sIdx];
+        X.slot.onClick = [this, sIdx] { showFxMenu (sIdx); };
+        X.edit.onClick = [this, sIdx]
+        {
+            auto& ui = fxUI[(size_t) sIdx];
+            if (ui.window != nullptr) { ui.window.reset(); return; }
+            if (auto* inst = proc.getFxInstance (sIdx))
+                ui.window = std::make_unique<PluginWindow> (*inst, [sp = juce::Component::SafePointer<DroolEditor> (this), sIdx]
+                {
+                    juce::MessageManager::callAsync ([sp, sIdx] { if (sp != nullptr) sp->fxUI[(size_t) sIdx].window.reset(); });
+                });
+        };
+        X.byp.setClickingTogglesState (true);
+        X.byp.onClick = [this, sIdx] { proc.setFxBypass (sIdx, fxUI[(size_t) sIdx].byp.getToggleState()); };
+        for (auto* c : std::initializer_list<juce::Component*> { &X.slot, &X.edit, &X.byp })
+        {
+            addAndMakeVisible (c);
+            page1.push_back (c);
+        }
+    }
+    scanButton.onClick = [this] { openScanner(); };
+    addAndMakeVisible (scanButton);
+    page1.push_back (&scanButton);
+    proc.onFxChanged = [sp = juce::Component::SafePointer<DroolEditor> (this)] { if (sp != nullptr) sp->refreshFxUI(); };
+    refreshFxUI();
+
     // Drip-Kante unter dem Header: feste Positionen, lebendige Längen
     juce::Random rng (2537);
     for (int i = 0; i < 17; ++i)
@@ -390,9 +510,10 @@ DroolEditor::DroolEditor (DroolProcessor& p) : AudioProcessorEditor (&p), proc (
                            2.0f + rng.nextFloat() * 8.0f });
     bandsSmoothed.fill (-100.0f);
 
-    setSize (1280, 840);
+    setSize (1280, 880);
     applyTheme();
     refreshPatterns();
+    showPage (0);
     lastTime = juce::Time::getMillisecondCounterHiRes();
     startTimerHz (50);
 }
@@ -400,6 +521,9 @@ DroolEditor::DroolEditor (DroolProcessor& p) : AudioProcessorEditor (&p), proc (
 DroolEditor::~DroolEditor()
 {
     stopTimer();
+    proc.onFxChanged = nullptr;
+    for (auto& X : fxUI) X.window.reset();
+    scanWindow.reset();
     for (auto* k : knobs) k->slider.removeListener (this);
     setLookAndFeel (nullptr);
 }
@@ -415,6 +539,10 @@ void DroolEditor::applyTheme()
         f.setColour (juce::TextButton::buttonColourId, look.bg);
     }
     reseed.setColour (juce::TextButton::textColourOffId, look.accent2);
+    for (auto& L : loopUI) L.rec.setColour (juce::TextButton::buttonOnColourId, look.alert);
+    for (auto& X : fxUI) X.byp.setColour (juce::TextButton::buttonOnColourId, look.alert);
+    scanButton.setColour (juce::TextButton::textColourOffId, look.accent2);
+    scanButton.setColour (juce::TextButton::buttonColourId, look.bg);
     sendLookAndFeelChange();
     repaint();
 }
@@ -433,6 +561,12 @@ void DroolEditor::chooseSample (int voice)
 
 void DroolEditor::filesDropped (const juce::StringArray& files, int x, int y)
 {
+    if (page == 1 && panels[2].contains (x, y) && ! files.isEmpty())
+    {
+        proc.loadFile (y < panels[2].getCentreY() ? 0 : 1, juce::File (files[0]));
+        return;
+    }
+
     int target = 0;
     for (int v = 0; v < DroolProcessor::kNumVoices; ++v)
         if (rows[(size_t) v].bounds.contains (x, y)) target = v;
@@ -481,12 +615,10 @@ float DroolEditor::stepSpacing() const
 
 void DroolEditor::refreshPatterns()
 {
-    const int seed = (int) proc.apvts.getRawParameterValue ("seed")->load();
+    const int seed = proc.tablesSeed.load();
     if (seed != tableSeed)
     {
         if (tableSeed != -1) seedChangeTime = clockSec;
-        for (int v = 0; v < DroolProcessor::kNumVoices; ++v)
-            tables[(size_t) v].generate (drool::voiceSeed (seed, v));
         tableSeed = seed;
     }
 
@@ -512,7 +644,7 @@ void DroolEditor::refreshPatterns()
         const float range = proc.apvts.getRawParameterValue (pre + "range")->load() * gR;
         for (int i = 0; i < DroolProcessor::kMaxSteps; ++i)
         {
-            const auto& st = tables[(size_t) v].steps[(size_t) i];
+            const auto st = proc.tables[(size_t) v].step (i);
             r.trig[(size_t) i] = sIdx >= 0 ? proc.seqs[(size_t) sIdx].steps[(size_t) i].load() : st.trig < dens;
             r.size[(size_t) i] = 1.0f - st.gain * range * 0.6f;
         }
@@ -631,13 +763,27 @@ void DroolEditor::tick (float dt)
     kBpm->label.setText (juce::String (bpm, 1) + " BPM", juce::dontSendNotification);
     kSeed->label.setText ("SEED " + juce::String::formatted ("%05d", tableSeed), juce::dontSendNotification);
 
+    for (int i = 0; i < 2; ++i)
+    {
+        static const char* recText[] { "REC", "ARMED", "REC \xe2\x97\x8f", "RE-REC" };
+        const int st = juce::jlimit (0, 3, proc.looperState (i));
+        loopUI[(size_t) i].rec.setButtonText (juce::String::fromUTF8 (recText[st]));
+        loopUI[(size_t) i].rec.setToggleState (st == 1 || st == 2, juce::dontSendNotification);
+    }
+    peakTimer += dt;
+    if (page == 1 && peakTimer > 0.15f)
+    {
+        peakTimer = 0.0f;
+        for (int i = 0; i < 2; ++i) proc.looperOverview (i, loopUI[(size_t) i].peaks, 120);
+    }
+
     if (! knobDrips.empty())
         repaint();
     else
     {
         repaint (dripArea.getUnion (voicesArea));
-        repaint (panels[2]);
-        repaint (panels[3]);
+        if (page == 0) { repaint (panels[2]); repaint (panels[3]); }
+        else for (auto& pr : panels) repaint (pr);
         repaint (meterArea.expanded (4));
         repaint (headerArea.getX(), headerArea.getY(), 280, headerArea.getHeight());
     }
@@ -764,7 +910,7 @@ void DroolEditor::paintVoices (juce::Graphics& g)
     g.setFont (mono (11.0f));
     g.setColour (look.dim);
     g.drawText ("SAMPLE", r0.name.getX(), hy, 150, 16, juce::Justification::centredLeft);
-    g.drawText (juce::String::fromUTF8 ("STRING · STEPS · DROPS"), r0.stringArea.getX(), hy, 300, 16, juce::Justification::centredLeft);
+    g.drawText ("TABLE", r0.stringArea.getX(), hy, 50, 16, juce::Justification::centredLeft);
     g.drawText ("RATE", r0.rate.getX(), hy, r0.rate.getWidth(), 16, juce::Justification::centred);
     for (size_t k = 0; k < 6; ++k)
         g.drawText (heads[k], r0.knobs[k]->slider.getX() - 4, hy, r0.knobs[k]->slider.getWidth() + 8, 16, juce::Justification::centred);
@@ -805,6 +951,7 @@ void DroolEditor::paintVoices (juce::Graphics& g)
 
         // Saite: Länge = Loop-Länge -> Polymetrie sichtbar; schwingt bei Treffer
         const float x0 = (float) r.stringArea.getX() + 10.0f;
+        if (lane >= 0) { paintLanes (g, v, x0, sp); continue; }
         const float y0 = (float) r.stringArea.getCentreY() - 6.0f;
         const float len = (float) (r.loopLen - 1) * sp;
         auto stringY = [&] (float x)
@@ -861,7 +1008,9 @@ void DroolEditor::paintVoices (juce::Graphics& g)
 
 void DroolEditor::paintPanels (juce::Graphics& g)
 {
-    static const char* titles[] { "SEQ A \xc2\xb7 64 DROPS", "SEQ B \xc2\xb7 64 DROPS", "FFT \xc2\xb7 STALAKTIT", "SEQ DELAY \xc2\xb7 RIPPLE" };
+    static const char* titles0[] { "SEQ A \xc2\xb7 64 DROPS", "SEQ B \xc2\xb7 64 DROPS", "FFT \xc2\xb7 STALAKTIT", "SEQ DELAY \xc2\xb7 RIPPLE" };
+    static const char* titles1[] { "LOOPER A", "LOOPER B", "FILE PLAYER A / B", "FX BUS \xc2\xb7 VST3 / AU" };
+    const auto& titles = page == 0 ? titles0 : titles1;
     for (size_t i = 0; i < panels.size(); ++i)
     {
         const auto p = DroolLook::dropRect (panels[i].toFloat());
@@ -873,8 +1022,250 @@ void DroolEditor::paintPanels (juce::Graphics& g)
         g.setFont (mono (11.0f, true));
         g.drawText (juce::String::fromUTF8 (titles[i]), t.withTrimmedLeft (12), juce::Justification::topLeft);
     }
-    paintFFT (g, fftView);
-    paintDelay (g, dlyView);
+    if (page == 0)
+    {
+        paintFFT (g, fftView);
+        paintDelay (g, dlyView);
+    }
+    else
+        paintPage2 (g);
+}
+
+// --- Lanes -----------------------------------------------------------------------------
+
+void DroolEditor::showLane (int l)
+{
+    lane = juce::jlimit (-1, DroolProcessor::kNumLanes - 1, l);
+    laneButtons[(size_t) (lane + 1)].setToggleState (true, juce::dontSendNotification);
+    for (auto& le : laneEditors) le.setVisible (lane >= 0);
+    repaint (voicesArea);
+}
+
+void DroolEditor::drawLane (int v, juce::Point<float> local)
+{
+    if (lane < 0) return;
+    auto& r = rows[(size_t) v];
+    const float sp = stepSpacing();
+    const int step = juce::jlimit (0, r.loopLen - 1, juce::roundToInt ((local.x - 10.0f) / sp));
+    const float top = 6.0f, bottom = (float) r.stringArea.getHeight() - 6.0f;
+    const float n = juce::jlimit (0.0f, 1.0f, (bottom - local.y) / (bottom - top));
+    proc.setLane (v, lane, step, DroolProcessor::laneIsBipolar (lane) ? n * 2.0f - 1.0f : n);
+    repaint (r.bounds);
+}
+
+void DroolEditor::paintLanes (juce::Graphics& g, int v, float x0, float sp)
+{
+    const auto& r = rows[(size_t) v];
+    const auto a = r.stringArea.toFloat();
+    const float top = a.getY() + 6.0f, bottom = a.getBottom() - 6.0f;
+    const bool bip = DroolProcessor::laneIsBipolar (lane);
+    const float base = bip ? (top + bottom) * 0.5f : bottom;
+    const float rr = juce::jlimit (2.5f, 5.0f, sp * 0.28f);
+    const int cur = proc.voiceStep[(size_t) v].load();
+
+    g.setColour (look.track);
+    g.drawLine (x0 - 4.0f, base, x0 + (float) (r.loopLen - 1) * sp + 4.0f, base, 1.0f);
+
+    for (int i = 0; i < r.loopLen; ++i)
+    {
+        const float val = proc.getLane (v, lane, i);
+        const float n = bip ? (val + 1.0f) * 0.5f : val;
+        const float x = x0 + (float) i * sp;
+        const float y = bottom - n * (bottom - top);
+        g.setColour (look.dim.withAlpha (0.55f));
+        g.drawLine (x, base, x, y, 1.2f);
+        drop::fill (g, { x, y }, rr, rr * 2.1f, 0.0f, look.liquidAt (n), 0.4f);
+        if (i == cur)
+        {
+            g.setColour (look.accent2);
+            g.drawEllipse (x - rr - 2.0f, y - rr - 2.0f, 2.0f * rr + 4.0f, 2.0f * rr + 4.0f, 1.3f);
+        }
+    }
+}
+
+// --- Seite 2: Looper, Files, FX-Bus ---------------------------------------------------------
+
+void DroolEditor::showPage (int p)
+{
+    page = juce::jlimit (0, 1, p);
+    pageButtons[(size_t) page].setToggleState (true, juce::dontSendNotification);
+    for (auto* c : page0) c->setVisible (page == 0);
+    for (auto* c : page1) c->setVisible (page == 1);
+    if (page == 1)
+        for (int i = 0; i < 2; ++i) proc.looperOverview (i, loopUI[(size_t) i].peaks, 120);
+    repaint();
+}
+
+void DroolEditor::chooseFile (int player)
+{
+    chooser = std::make_unique<juce::FileChooser> (juce::String::fromUTF8 ("Datei für Player ") + (player == 0 ? "A" : "B"),
+                                                   juce::File(), proc.formatManager.getWildcardForAllFormats());
+    chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+                          [this, player] (const juce::FileChooser& fc)
+                          {
+                              if (fc.getResult().existsAsFile()) proc.loadFile (player, fc.getResult());
+                          });
+}
+
+void DroolEditor::refreshFxUI()
+{
+    for (int sIdx = 0; sIdx < DroolProcessor::kNumFxSlots; ++sIdx)
+    {
+        auto& X = fxUI[(size_t) sIdx];
+        const auto name = proc.getFxName (sIdx);
+        X.slot.setButtonText (name.isEmpty() ? "+ PLUGIN" : name);
+        X.edit.setEnabled (name.isNotEmpty());
+        X.byp.setEnabled (name.isNotEmpty());
+        X.byp.setToggleState (proc.getFxBypass (sIdx), juce::dontSendNotification);
+        if (name.isEmpty()) X.window.reset();
+    }
+    repaint (panels[3]);
+}
+
+void DroolEditor::openScanner()
+{
+    if (scanWindow != nullptr) { scanWindow->toFront (true); return; }
+    scanWindow = std::make_unique<ScanWindow> (proc, [sp = juce::Component::SafePointer<DroolEditor> (this)]
+    {
+        juce::MessageManager::callAsync ([sp] { if (sp != nullptr) sp->scanWindow.reset(); });
+    });
+}
+
+void DroolEditor::showFxMenu (int slot)
+{
+    juce::Array<juce::PluginDescription> fxTypes;
+    for (const auto& t : proc.knownPlugins.getTypes())
+        if (! t.isInstrument) fxTypes.add (t);
+
+    juce::PopupMenu m;
+    if (fxTypes.isEmpty())
+        m.addItem (2, juce::String::fromUTF8 ("Noch keine Plugins bekannt – jetzt scannen …"));
+    else
+        juce::KnownPluginList::addToMenu (m, fxTypes, juce::KnownPluginList::sortByManufacturer);
+    m.addSeparator();
+    m.addItem (2, juce::String::fromUTF8 ("Plugins scannen …"));
+    if (proc.getFxInstance (slot) != nullptr) m.addItem (1, "Slot leeren");
+
+    m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&fxUI[(size_t) slot].slot),
+                     [sp = juce::Component::SafePointer<DroolEditor> (this), slot, fxTypes] (int result)
+                     {
+                         if (sp == nullptr || result == 0) return;
+                         if (result == 1) { sp->fxUI[(size_t) slot].window.reset(); sp->proc.removeFx (slot); return; }
+                         if (result == 2) { sp->openScanner(); return; }
+                         const int idx = juce::KnownPluginList::getIndexChosenByMenu (fxTypes, result);
+                         if (idx >= 0)
+                         {
+                             sp->fxUI[(size_t) slot].window.reset();
+                             sp->proc.loadFx (slot, fxTypes[idx]);
+                         }
+                     });
+}
+
+void DroolEditor::paintPage2 (juce::Graphics& g)
+{
+    // Looper: Wellenform des Loops, Abspielkopf als Tropfen
+    for (int i = 0; i < 2; ++i)
+    {
+        const auto& L = loopUI[(size_t) i];
+        const auto v = L.view;
+        g.setColour (look.bg.withAlpha (0.7f));
+        g.fillRoundedRectangle (v, 6.0f);
+
+        const int st = proc.looperState (i);
+        const float ph = proc.looperPhase (i);
+        const float cy = v.getCentreY();
+        const int n = (int) L.peaks.size();
+        float sum = 0.0f;
+        for (auto pk : L.peaks) sum += pk;
+
+        if (n > 0 && sum > 0.0f)
+        {
+            const float bw = v.getWidth() / (float) n;
+            for (int b = 0; b < n; ++b)
+            {
+                const float h = juce::jmin (1.0f, L.peaks[(size_t) b] * 1.6f) * v.getHeight() * 0.42f;
+                g.setColour (look.liquidAt ((float) b / (float) n).withAlpha (st == drool::Looper::Playing ? 0.9f : 0.5f));
+                g.fillRect (v.getX() + (float) b * bw + 0.5f, cy - h, juce::jmax (1.0f, bw - 1.0f), juce::jmax (1.0f, 2.0f * h));
+            }
+        }
+
+        g.setFont (mono (11.0f));
+        if (st == 0 && sum <= 0.0f)
+        {
+            g.setColour (look.dim);
+            g.drawText (juce::String::fromUTF8 ("REC \xe2\x86\x92 startet auf der n\xc3\xa4" "chsten 1"), v.toNearestInt(), juce::Justification::centred);
+        }
+        else if (st == 1)
+        {
+            g.setColour (look.accent2.withAlpha (0.5f + 0.5f * std::sin (clockSec * 9.0f)));
+            g.drawText ("WARTET AUF DIE 1", v.toNearestInt(), juce::Justification::centred);
+        }
+
+        if (st >= 2)
+        {
+            const float x = v.getX() + ph * v.getWidth();
+            g.setColour (st == 2 ? look.alert : look.ink);
+            g.drawLine (x, v.getY() + 12.0f, x, v.getBottom() - 4.0f, 1.3f);
+            drop::fill (g, { x, v.getY() + 8.0f }, 3.5f, 7.5f, pi, st == 2 ? look.alert : look.accent2, 0.4f);
+        }
+    }
+
+    // File-Player: Wellenform, gewählter Bereich, Abspielposition
+    for (int i = 0; i < 2; ++i)
+    {
+        const auto& F = fileUI[(size_t) i];
+        const auto v = F.view;
+        g.setColour (look.bg.withAlpha (0.7f));
+        g.fillRoundedRectangle (v, 5.0f);
+
+        const auto nm = proc.getFileName (i);
+        g.setFont (mono (11.0f));
+        g.setColour (nm.isEmpty() ? look.dim : look.ink);
+        g.drawText ((i == 0 ? "A  " : "B  ") + (nm.isEmpty() ? juce::String::fromUTF8 ("\xe2\x80\x94 Datei laden \xe2\x80\x94") : nm),
+                    F.nameArea, juce::Justification::centredLeft, true);
+
+        const auto& pk = proc.getFilePeaks (i);
+        if (pk.empty()) continue;
+        const float start = proc.apvts.getRawParameterValue (i == 0 ? "fpA_start" : "fpB_start")->load();
+        const float len = proc.apvts.getRawParameterValue (i == 0 ? "fpA_len" : "fpB_len")->load();
+        const float r0 = start, r1 = start + len * (1.0f - start);
+        const int n = (int) pk.size();
+        const float bw = v.getWidth() / (float) n, cy = v.getCentreY();
+        for (int b = 0; b < n; ++b)
+        {
+            const float t = (float) b / (float) n;
+            const bool in = t >= r0 && t <= r1;
+            const float h = juce::jmin (1.0f, pk[(size_t) b] * 1.3f) * v.getHeight() * 0.45f;
+            g.setColour (in ? look.liquidAt (t) : look.track);
+            g.fillRect (v.getX() + (float) b * bw, cy - h, juce::jmax (1.0f, bw), juce::jmax (1.0f, 2.0f * h));
+        }
+        const float pos = proc.filePos (i);
+        if (pos >= 0.0f)
+        {
+            const float x = v.getX() + pos * v.getWidth();
+            g.setColour (look.ink);
+            g.drawLine (x, v.getY(), x, v.getBottom(), 1.2f);
+        }
+    }
+
+    // FX-Bus: Slot-Nummern als Tropfen, Kette von oben nach unten, Fehlermeldung
+    for (int sIdx = 0; sIdx < DroolProcessor::kNumFxSlots; ++sIdx)
+    {
+        const auto b = fxUI[(size_t) sIdx].slot.getBounds().toFloat();
+        const bool used = proc.getFxInstance (sIdx) != nullptr;
+        const bool byp = proc.getFxBypass (sIdx);
+        const juce::Point<float> c (b.getX() - 12.0f, b.getCentreY() + 2.0f);
+        drop::fill (g, c, 6.0f, 12.0f, 0.0f, used ? (byp ? look.track : look.liquidAt ((float) sIdx / 3.0f)) : look.track, used ? 0.4f : 0.0f);
+        g.setColour (look.bg);
+        g.setFont (mono (10.0f, true));
+        g.drawText (juce::String (sIdx + 1), juce::Rectangle<float> (12.0f, 10.0f).withCentre (c.translated (0.0f, 0.5f)), juce::Justification::centred);
+    }
+    if (proc.lastFxError.isNotEmpty())
+    {
+        g.setColour (look.alert);
+        g.setFont (mono (10.0f));
+        g.drawText (proc.lastFxError, scanButton.getBounds().translated (0, -18).withHeight (16), juce::Justification::centredLeft, true);
+    }
 }
 
 void DroolEditor::paintFFT (juce::Graphics& g, juce::Rectangle<float> v)
@@ -955,6 +1346,13 @@ void DroolEditor::resized()
     headerArea = area.removeFromTop (86);
     dripArea = area.removeFromTop (26);
     voicesArea = area.removeFromTop (18 + 8 * 54);
+    tabStrip = area.removeFromTop (30);
+    {
+        auto t = tabStrip.reduced (16, 4).withTrimmedTop (4);
+        pageButtons[0].setBounds (t.removeFromLeft (170));
+        t.removeFromLeft (6);
+        pageButtons[1].setBounds (t.removeFromLeft (200));
+    }
 
     // Header rechts -> links
     auto h = headerArea.reduced (16, 8);
@@ -996,6 +1394,12 @@ void DroolEditor::resized()
         for (auto* k : r.knobs) k->slider.setBounds (row.removeFromLeft (46).withSizeKeepingCentre (42, 42));
         row.removeFromLeft (8);
         r.mute.setBounds (row.removeFromLeft (40).withSizeKeepingCentre (40, 26));
+    }
+    for (int v = 0; v < DroolProcessor::kNumVoices; ++v)
+        laneEditors[(size_t) v].setBounds (rows[(size_t) v].stringArea);
+    {
+        auto lb = juce::Rectangle<int> (rows[0].stringArea.getX() + 46, voicesArea.getY() + 1, rows[0].stringArea.getWidth() - 46, 17);
+        for (auto& b : laneButtons) b.setBounds (lb.removeFromLeft (62).reduced (2, 0));
     }
 
     // Panels
@@ -1046,5 +1450,76 @@ void DroolEditor::resized()
         const int w = bottom.getWidth() / 5;
         for (auto* k : { kDlyTime, kDlyFb, kDlyTone, kDlySeq, kDlyMix }) placeKnob (bottom, k, w);
         dlyView = in.withTrimmedBottom (4).toFloat();
+    }
+
+    // --- Seite 2 ---
+    for (int i = 0; i < 2; ++i)
+    {
+        auto& L = loopUI[(size_t) i];
+        auto in = panels[(size_t) i].reduced (14, 10);
+        in.removeFromTop (22);
+        auto row2 = in.removeFromBottom (42);
+        in.removeFromBottom (4);
+        auto row1 = in.removeFromBottom (26);
+        in.removeFromBottom (6);
+        L.view = in.toFloat();
+        L.rec.setBounds (row1.removeFromLeft (70));
+        row1.removeFromLeft (5);
+        L.dub.setBounds (row1.removeFromLeft (50));
+        row1.removeFromLeft (5);
+        L.rev.setBounds (row1.removeFromLeft (50));
+        row1.removeFromLeft (5);
+        L.clear.setBounds (row1);
+        L.src.setBounds (row2.removeFromLeft (64).withSizeKeepingCentre (64, 26));
+        row2.removeFromLeft (4);
+        L.bars.setBounds (row2.removeFromLeft (76).withSizeKeepingCentre (76, 26));
+        row2.removeFromLeft (4);
+        L.speed.setBounds (row2.removeFromLeft (58).withSizeKeepingCentre (58, 26));
+        L.level->label.setBounds (row2.removeFromBottom (12));
+        L.level->slider.setBounds (row2.withSizeKeepingCentre (30, 30));
+    }
+    {
+        auto in = panels[2].reduced (14, 10);
+        in.removeFromTop (22);
+        const int half = in.getHeight() / 2;
+        for (int i = 0; i < 2; ++i)
+        {
+            auto& F = fileUI[(size_t) i];
+            auto r = (i == 0 ? in.removeFromTop (half) : in).reduced (0, 2);
+            auto top = r.removeFromTop (24);
+            F.load.setBounds (top.removeFromLeft (28));
+            top.removeFromLeft (6);
+            F.on.setBounds (top.removeFromRight (40));
+            top.removeFromRight (4);
+            F.mode.setBounds (top.removeFromRight (66));
+            top.removeFromRight (4);
+            F.nameArea = top;
+            r.removeFromTop (3);
+            auto knobsRow = r.removeFromBottom (44);
+            F.view = r.toFloat();
+            const int kw = knobsRow.getWidth() / 4;
+            for (auto* k : F.knobs)
+            {
+                auto c = knobsRow.removeFromLeft (kw);
+                k->label.setBounds (c.removeFromBottom (12));
+                k->slider.setBounds (c.withSizeKeepingCentre (30, 30));
+            }
+        }
+    }
+    {
+        auto in = panels[3].reduced (14, 10);
+        in.removeFromTop (22);
+        scanButton.setBounds (in.removeFromBottom (26));
+        in.removeFromBottom (22);
+        const int rh = in.getHeight() / DroolProcessor::kNumFxSlots;
+        for (auto& X : fxUI)
+        {
+            auto r = in.removeFromTop (rh).withTrimmedLeft (24);
+            X.byp.setBounds (r.removeFromRight (44).withSizeKeepingCentre (44, 26));
+            r.removeFromRight (4);
+            X.edit.setBounds (r.removeFromRight (48).withSizeKeepingCentre (48, 26));
+            r.removeFromRight (6);
+            X.slot.setBounds (r.withSizeKeepingCentre (r.getWidth(), 28));
+        }
     }
 }

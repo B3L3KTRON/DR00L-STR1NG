@@ -81,6 +81,63 @@ public:
     double nowMs = 0.0; // vom Editor gesetzt (testbar ohne Echtzeit)
 };
 
+// Zeichenfläche über einer Saite: Maus ziehen = Tabellenwerte malen (interpoliert, damit nichts ausgelassen wird)
+class LaneEditor : public juce::Component
+{
+public:
+    std::function<void (juce::Point<float>)> onDraw;
+    void mouseDown (const juce::MouseEvent& e) override { last = e.position; if (onDraw) onDraw (e.position); }
+    void mouseDrag (const juce::MouseEvent& e) override
+    {
+        const auto d = e.position - last;
+        const int n = juce::jmax (1, (int) (std::abs (d.x) / 3.0f));
+        for (int i = 1; i <= n; ++i)
+            if (onDraw) onDraw (last + d * ((float) i / (float) n));
+        last = e.position;
+    }
+private:
+    juce::Point<float> last;
+};
+
+// Fenster für die Oberfläche eines gehosteten Plugins
+class PluginWindow : public juce::DocumentWindow
+{
+public:
+    PluginWindow (juce::AudioPluginInstance& inst, std::function<void()> closed)
+        : juce::DocumentWindow (inst.getName(), juce::Colours::black, juce::DocumentWindow::closeButton), onClosed (std::move (closed))
+    {
+        setUsingNativeTitleBar (true);
+        if (auto* ed = inst.createEditorIfNeeded()) setContentOwned (ed, true);
+        else setContentOwned (new juce::GenericAudioProcessorEditor (inst), true);
+        centreWithSize (getWidth(), getHeight());
+        setVisible (true);
+    }
+    void closeButtonPressed() override { if (onClosed) onClosed(); }
+private:
+    std::function<void()> onClosed;
+};
+
+// Plugin-Scanner (JUCEs PluginListComponent)
+class ScanWindow : public juce::DocumentWindow
+{
+public:
+    ScanWindow (DroolProcessor& p, std::function<void()> closed)
+        : juce::DocumentWindow (juce::String::fromUTF8 ("DR00L STR1NG – Plugins scannen"), juce::Colours::black, juce::DocumentWindow::closeButton),
+          proc (p), onClosed (std::move (closed))
+    {
+        setUsingNativeTitleBar (true);
+        const auto deadMans = proc.getPluginListFile().getSiblingFile ("scan-crashed.txt");
+        setContentOwned (new juce::PluginListComponent (proc.pluginFormats, proc.knownPlugins, deadMans, nullptr, true), true);
+        setResizable (true, false);
+        centreWithSize (700, 500);
+        setVisible (true);
+    }
+    void closeButtonPressed() override { proc.saveKnownPlugins(); if (onClosed) onClosed(); }
+private:
+    DroolProcessor& proc;
+    std::function<void()> onClosed;
+};
+
 class DroolEditor : public juce::AudioProcessorEditor,
                     public juce::FileDragAndDropTarget,
                     private juce::Slider::Listener,
@@ -100,6 +157,8 @@ public:
     // für Snapshot/Video-Test
     void advanceAnimation (float seconds) { tick (seconds); }
     juce::Slider* findKnob (const juce::String& labelText);
+    void showPage (int p);
+    void showLane (int l);
 
 private:
     using SliderAtt = juce::AudioProcessorValueTreeState::SliderAttachment;
@@ -152,6 +211,13 @@ private:
     void paintPanels (juce::Graphics&);
     void paintFFT (juce::Graphics&, juce::Rectangle<float>);
     void paintDelay (juce::Graphics&, juce::Rectangle<float>);
+    void paintPage2 (juce::Graphics&);
+    void paintLanes (juce::Graphics&, int v, float x0, float sp);
+    void drawLane (int v, juce::Point<float> local);
+    void chooseFile (int player);
+    void showFxMenu (int slot);
+    void refreshFxUI();
+    void openScanner();
 
     DroolProcessor& proc;
     DroolLook look;
@@ -181,8 +247,52 @@ private:
     std::array<juce::Rectangle<int>, 4> panels;
     juce::Rectangle<float> fftView, dlyView;
 
-    std::array<drool::RandomTable, DroolProcessor::kNumVoices> tables;
     int tableSeed = -1;
+
+    // Tabellen-Lanes
+    int lane = -1; // -1 = Tropfen-Ansicht
+    std::array<juce::TextButton, 1 + DroolProcessor::kNumLanes> laneButtons;
+    std::array<LaneEditor, DroolProcessor::kNumVoices> laneEditors;
+
+    // Seiten unten
+    int page = 0;
+    std::array<juce::TextButton, 2> pageButtons;
+    std::vector<juce::Component*> page0, page1;
+    juce::Rectangle<int> tabStrip;
+
+    struct LooperUI
+    {
+        juce::TextButton rec { "REC" }, dub { "DUB" }, rev { "REV" }, clear { "CLEAR" };
+        juce::ComboBox src, bars, speed;
+        std::unique_ptr<ComboAtt> srcAtt, barsAtt, speedAtt;
+        std::unique_ptr<ButtonAtt> dubAtt, revAtt;
+        Knob* level = nullptr;
+        juce::Rectangle<float> view;
+        std::vector<float> peaks;
+    };
+    std::array<LooperUI, 2> loopUI;
+
+    struct FileUI
+    {
+        juce::TextButton load { "+" }, on { "ON" };
+        juce::ComboBox mode;
+        std::unique_ptr<ComboAtt> modeAtt;
+        std::unique_ptr<ButtonAtt> onAtt;
+        std::array<Knob*, 4> knobs {}; // start, len, pitch, level
+        juce::Rectangle<float> view;
+        juce::Rectangle<int> nameArea;
+    };
+    std::array<FileUI, 2> fileUI;
+
+    struct FxUI
+    {
+        juce::TextButton slot, edit { "EDIT" }, byp { "BYP" };
+        std::unique_ptr<PluginWindow> window;
+    };
+    std::array<FxUI, DroolProcessor::kNumFxSlots> fxUI;
+    juce::TextButton scanButton { "SCAN PLUGINS" };
+    std::unique_ptr<ScanWindow> scanWindow;
+    float peakTimer = 0.0f;
     std::vector<Particle> particles;
     std::vector<Ripple> ripples;
     std::vector<Drip> drips;

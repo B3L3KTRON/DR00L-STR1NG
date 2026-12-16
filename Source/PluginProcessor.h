@@ -3,23 +3,47 @@
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <array>
 #include <atomic>
+#include <memory>
+#include <vector>
 #include "dsp/Rng.h"
 #include "dsp/Voice.h"
 #include "dsp/SpectralFilter.h"
 #include "dsp/SeqDelay.h"
+#include "dsp/Looper.h"
+#include "dsp/FilePlayer.h"
 
+// Signalfluss:
+//   8 Module ──┐
+//   2 File-Player ─┼─> MIX ──> 2 Looper (Quelle: MIX oder Modul 1–8) ──> FFT ──> Seq-Delay ──> FX-Bus (4 Plugins) ──> Master
 class DroolProcessor : public juce::AudioProcessor,
                        private juce::Timer
 {
 public:
     static constexpr int kNumVoices = 8;
     static constexpr int kMaxSteps = 64;
+    static constexpr int kNumLanes = 6;     // CHANCE, PITCH, START, PAN, LEVEL, REVERSE
+    static constexpr int kNumFxSlots = 4;
+    static constexpr int kChunk = 512;      // interne Blockgröße (beliebige Host-Blöcke)
+
+    enum Lane { LaneChance = 0, LanePitch, LaneStart, LanePan, LaneLevel, LaneReverse };
+    static bool laneIsBipolar (int lane) noexcept { return lane == LanePitch || lane == LanePan; }
 
     struct StepSeq
     {
         StepSeq() { for (auto& s : steps) s.store (false); }
         std::array<std::atomic<bool>, kMaxSteps> steps;
         std::atomic<int> playPos { -1 };
+    };
+
+    // Die Zufallstabelle eines Moduls, als zeichenbare "Lanes".
+    // Werte in Anzeige-Einheiten: unipolar 0..1 (mehr = mehr), bipolar -1..1.
+    struct VoiceTable
+    {
+        VoiceTable() { for (auto& l : lanes) for (auto& v : l) v.store (0.0f); }
+        std::array<std::array<std::atomic<float>, kMaxSteps>, kNumLanes> lanes;
+
+        void fromRandom (const drool::RandomTable& t) noexcept;
+        drool::StepData step (int i) const noexcept;
     };
 
     DroolProcessor();
@@ -50,18 +74,50 @@ public:
     // --- Message-Thread-API -------------------------------------------------
     bool loadSample (int voice, const juce::File& file);
     juce::String getSampleName (int voice) const;
-    void freezeToSeq (int seqIndex);   // Zufalls-Pattern des Ziel-Moduls in Seq A/B festnageln
+    void freezeToSeq (int seqIndex);
     void randomiseSeed();
     float getSpectrumBandDb (int band) const noexcept { return spectral.getBandDb (band); }
+
+    float getLane (int voice, int lane, int step) const noexcept;
+    void setLane (int voice, int lane, int step, float value) noexcept;
+
+    // Looper
+    void looperRecord (int idx) { loopers[(size_t) idx].requestRecord(); }
+    void looperClear (int idx)  { loopers[(size_t) idx].requestClear(); }
+    int looperState (int idx) const { return loopers[(size_t) idx].state.load(); }
+    float looperPhase (int idx) const { return loopers[(size_t) idx].uiPhase.load(); }
+    void looperOverview (int idx, std::vector<float>& peaks, int bins) const;
+
+    // File-Player
+    bool loadFile (int player, const juce::File& file);
+    juce::String getFileName (int player) const;
+    const std::vector<float>& getFilePeaks (int player) const { return files[(size_t) player].peaks; }
+    float filePos (int player) const { return players[(size_t) player].uiPos.load(); }
+
+    // FX-Bus
+    juce::AudioPluginFormatManager pluginFormats;
+    juce::KnownPluginList knownPlugins;
+    juce::File getPluginListFile() const;
+    void saveKnownPlugins();
+    void loadFx (int slot, const juce::PluginDescription& desc, const juce::MemoryBlock& state = {});
+    void removeFx (int slot);
+    juce::AudioPluginInstance* getFxInstance (int slot) const { return fx[(size_t) slot].uiInstance; }
+    juce::String getFxName (int slot) const { return fx[(size_t) slot].name; }
+    void setFxBypass (int slot, bool b) { fx[(size_t) slot].bypass.store (b); }
+    bool getFxBypass (int slot) const { return fx[(size_t) slot].bypass.load(); }
+    juce::String lastFxError;
+    std::function<void()> onFxChanged; // UI-Hook (Message-Thread)
 
     juce::AudioProcessorValueTreeState apvts;
     juce::AudioFormatManager formatManager;
     std::array<StepSeq, 2> seqs;
-    std::array<std::atomic<int>, kNumVoices> voiceStep;   // für die UI-Anzeige
-    std::array<std::atomic<int>, kNumVoices> voiceHit;    // zählt Trigger hoch (UI-Blitz)
-    std::atomic<float> uiOutLevel { 0.0f };               // Peak des Ausgangs (linear), für das OUT-Tropfen-Meter
-    std::atomic<double> uiPpq { 0.0 };                    // Beat-Position für Puls-Animationen
+    std::array<VoiceTable, kNumVoices> tables;
+    std::array<std::atomic<int>, kNumVoices> voiceStep;
+    std::array<std::atomic<int>, kNumVoices> voiceHit;
+    std::atomic<float> uiOutLevel { 0.0f };
+    std::atomic<double> uiPpq { 0.0 };
     std::atomic<bool> uiRunning { false };
+    std::atomic<int> tablesSeed { -1 };
 
     static juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
     static const juce::StringArray& rateNames();
@@ -69,21 +125,45 @@ public:
 
 private:
     void timerCallback() override;
+    void processChunk (juce::AudioBuffer<float>& buffer, int start, int num, double ppq, double ppqPerSample,
+                       double bpm, bool running);
+    void updateLatency();
 
     struct Slot
     {
         juce::SpinLock lock;
         drool::SampleData::Ptr pending;
         juce::ReferenceCountedArray<drool::SampleData> retired;
-        juce::File file;      // nur Message-Thread
-        juce::String name;    // nur Message-Thread
+        juce::File file;
+        juce::String name;
+        std::vector<float> peaks; // nur File-Player
+    };
+
+    struct FxSlot
+    {
+        juce::SpinLock lock;
+        std::unique_ptr<juce::AudioPluginInstance> active, pending;
+        bool hasPending = false;
+        std::vector<std::unique_ptr<juce::AudioPluginInstance>> retired;
+        std::atomic<bool> bypass { false };
+        juce::AudioPluginInstance* uiInstance = nullptr; // Message-Thread-Sicht
+        juce::PluginDescription desc;
+        juce::String name;
     };
 
     std::array<Slot, kNumVoices> slots;
+    std::array<Slot, 2> files;
+    std::array<FxSlot, kNumFxSlots> fx;
     std::array<drool::Voice, kNumVoices> voices;
-    std::array<drool::RandomTable, kNumVoices> tables;
+    std::array<drool::FilePlayer, 2> players;
+    std::array<drool::Looper, 2> loopers;
     drool::SpectralFilter spectral;
     drool::SeqDelay delay;
+
+    juce::AudioBuffer<float> voiceBufs;  // 2 Kanäle pro Modul
+    juce::AudioBuffer<float> mixBuf;     // MIX-Snapshot für die Looper
+    juce::AudioBuffer<float> fxScratch;  // Plugins mit mehr als 2 Kanälen
+    juce::MidiBuffer fxMidi;
 
     struct VoiceParams
     {
@@ -94,11 +174,16 @@ private:
     std::array<std::atomic<float>*, 2> pSeqLen {}, pSeqTarget {};
     std::atomic<float>* pFftMode, * pFftThresh, * pFftJitter, * pFftMix;
     std::atomic<float>* pDlyTime, * pDlyFb, * pDlyTone, * pDlySeq, * pDlyMix;
+    struct LooperParams { std::atomic<float>* src, * bars, * speed, * rev, * dub, * level; };
+    struct PlayerParams { std::atomic<float>* on, * level, * pitch, * start, * len, * mode; };
+    std::array<LooperParams, 2> lpp {};
+    std::array<PlayerParams, 2> fpp {};
 
     juce::SmoothedValue<float> masterGain;
     double sr = 44100.0;
+    int blockSize = 512;
     double internalPpq = 0.0;
-    int lastSeed = -1;
+    std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>> (true);
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (DroolProcessor)
 };

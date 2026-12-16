@@ -64,6 +64,86 @@ static juce::AudioBuffer<float> render (int seed, std::array<int, 8>& hits, cons
     return all;
 }
 
+// Looper: 1 Takt MIX aufnehmen, dann alle Module stumm -> der Looper muss allein weiterspielen.
+// File-Player: Datei an, Module stumm -> Signal vorhanden.  Tabellen: gezeichneter Wert wirkt sofort.
+static bool featureTests()
+{
+    bool ok = true;
+    const double sr = 48000.0;
+    const int bs = 480;
+    juce::MidiBuffer midi;
+
+    auto rms = [] (const juce::AudioBuffer<float>& b)
+    {
+        double s = 0; for (int c = 0; c < 2; ++c) for (int i = 0; i < b.getNumSamples(); ++i) s += b.getSample (c, i) * b.getSample (c, i);
+        return 10.0 * std::log10 (s / (2.0 * b.getNumSamples()) + 1e-20);
+    };
+    auto run = [&] (DroolProcessor& p, double seconds)
+    {
+        const int total = (int) (sr * seconds);
+        juce::AudioBuffer<float> all (2, total), blk (2, bs);
+        for (int pos = 0; pos < total; pos += bs)
+        {
+            p.processBlock (blk, midi);
+            for (int c = 0; c < 2; ++c) all.copyFrom (c, pos, blk, c, 0, juce::jmin (bs, total - pos));
+        }
+        return all;
+    };
+    auto set = [] (DroolProcessor& p, const char* id, float v) { auto* q = p.apvts.getParameter (id); q->setValueNotifyingHost (q->convertTo0to1 (v)); };
+
+    {   // Looper
+        DroolProcessor p;
+        for (int v = 0; v < 8; ++v) p.loadSample (v, makeTestSample (v));
+        set (p, "lpA_bars", 0.0f); // 1 Takt
+        p.setPlayConfigDetails (0, 2, sr, bs);
+        p.prepareToPlay (sr, bs);
+        run (p, 0.2);
+        p.looperRecord (0);                       // wartet auf die nächste 1 (Takt 2 bei 120 BPM = 2 s)
+        run (p, 0.3);
+        const int armed = p.looperState (0);
+        run (p, 3.8);                             // nimmt Takt 2 auf (2–4 s), danach Wiedergabe
+        const int playing = p.looperState (0);
+        for (int v = 0; v < 8; ++v) set (p, ("v" + juce::String (v + 1) + "_mute").toRawUTF8(), 1.0f);
+        set (p, "dly_mix", 0.0f);
+        run (p, 3.0);                             // Delay-/Release-Reste ausklingen lassen
+        const auto out = run (p, 2.0);
+        const double level = rms (out);
+        p.looperClear (0);
+        run (p, 3.0);
+        const double after = rms (run (p, 1.0));
+        std::printf ("looper: armed=%d playing=%d  loop-only=%.1f dB  after clear=%.1f dB\n", armed, playing, level, after);
+        ok = ok && armed == 1 && playing == 3 && level > -45.0 && after < -90.0;
+    }
+    {   // File-Player
+        DroolProcessor p;
+        p.loadFile (0, makeTestSample (3));
+        set (p, "fpA_on", 1.0f);
+        for (int v = 0; v < 8; ++v) set (p, ("v" + juce::String (v + 1) + "_mute").toRawUTF8(), 1.0f);
+        p.setPlayConfigDetails (0, 2, sr, bs);
+        p.prepareToPlay (sr, bs);
+        run (p, 0.3);
+        const double level = rms (run (p, 1.0));
+        std::printf ("file player: %.1f dB, pos=%.3f\n", level, p.filePos (0));
+        ok = ok && level > -40.0 && p.filePos (0) >= 0.0f;
+    }
+    {   // Tabellen
+        DroolProcessor p;
+        p.setLane (0, DroolProcessor::LaneChance, 5, 1.0f);
+        p.setLane (0, DroolProcessor::LanePitch, 5, -0.5f);
+        const auto st = p.tables[0].step (5);
+        std::printf ("lanes: trig=%.2f pitch=%.2f\n", st.trig, st.pitch);
+        ok = ok && st.trig == 0.0f && st.pitch == -0.5f;
+
+        juce::MemoryBlock state;            // gezeichnete Werte überleben Speichern/Laden
+        p.getStateInformation (state);
+        DroolProcessor q;
+        q.setStateInformation (state.getData(), (int) state.getSize());
+        ok = ok && q.getLane (0, DroolProcessor::LanePitch, 5) == -0.5f;
+        std::printf ("lanes after state reload: pitch=%.2f\n", q.getLane (0, DroolProcessor::LanePitch, 5));
+    }
+    return ok;
+}
+
 int main()
 {
     juce::ScopedJuceInitialiser_GUI init;
@@ -100,5 +180,7 @@ int main()
     for (int ch = 0; ch < 2; ++ch)
         for (int i = 0; i < d.getNumSamples(); ++i) { const float x = d.getSample (ch, i); if (! std::isfinite (x)) finS = false; peakS = std::max (peakS, std::abs (x)); }
     std::printf ("stress (Freeze 100%%, Feedback max, Master +6 dB): finite=%d peak=%.2f\n", finS, peakS);
-    return finS && finite && peak < 1.5f && diffAB < 1e-4f && diffAC > 1e-3f ? 0 : 1;
+    const bool feat = featureTests();
+    std::printf ("feature tests: %s\n", feat ? "OK" : "FAILED");
+    return feat && finS && finite && peak < 1.5f && diffAB < 1e-4f && diffAC > 1e-3f ? 0 : 1;
 }
