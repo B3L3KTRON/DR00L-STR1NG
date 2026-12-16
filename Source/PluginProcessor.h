@@ -108,6 +108,19 @@ public:
     juce::String lastFxError;
     std::function<void()> onFxChanged; // UI-Hook (Message-Thread)
 
+    // Zufall mit musikalischen Regeln + Undo
+    enum RandomWhat { RandPattern = 1, RandSound = 2, RandAll = 3 };
+    void randomiseVoice (int v, int what, bool withUndo = true);
+    void randomiseLane (int v, int lane);
+    void randomiseAll();
+    void setVoiceLocked (int v, bool locked) { voiceLocked[(size_t) v].store (locked); }
+    bool isVoiceLocked (int v) const { return voiceLocked[(size_t) v].load(); }
+    void pushUndo();
+    bool undo();
+    bool canUndo() const noexcept { return ! undoStack.empty(); }
+    std::array<std::atomic<int>, kNumVoices> voiceRandomGen;
+    std::atomic<int> randomGeneration { 0 };
+
     // Master-Aufnahme (frei, direkt auf Platte)
     bool startMasterRecording();
     void stopMasterRecording();
@@ -225,6 +238,12 @@ private:
     double sr = 44100.0;
     int blockSize = 512;
     double internalPpq = 0.0;
+    void setParam (const juce::String& id, float value);
+    std::array<std::atomic<bool>, kNumVoices> voiceLocked;
+    struct Snapshot { juce::ValueTree params; std::vector<float> lanes; int seed = 0; std::array<bool, kNumVoices> locks {}; };
+    std::vector<Snapshot> undoStack;
+    juce::Random rng;
+
     std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>> (true);
     juce::ThreadPool exportPool { 1 }; // zuletzt deklariert -> wird zuerst beendet
 

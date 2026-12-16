@@ -63,7 +63,10 @@ int main (int argc, char** argv)
     runFor (0.1);
     p.looperRecord (0);
     p.looperRecord (1);
-    runFor (2.93);
+    runFor (2.73);
+    p.setVoiceLocked (6, true);
+    p.randomiseVoice (1, DroolProcessor::RandAll);
+    runFor (0.2);
     for (int i = 0; i < 2; ++i)
     {
         auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 1.0f);

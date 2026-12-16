@@ -186,6 +186,31 @@ static bool featureTests()
         std::printf ("  master recording: %s  %.2f s (soll ~9.0)\n", recFile.getFileName().toRawUTF8(), recSec);
         ok = ok && armed == DroolProcessor::ExpArmed && exportOk && std::abs (recSec - 9.0) < 0.05;
     }
+    {   // Würfeln: Sperre respektiert, Pitch nur in Intervallen, Undo stellt exakt wieder her
+        DroolProcessor p;
+        auto val = [&] (const juce::String& id) { return p.apvts.getRawParameterValue (id)->load(); };
+        p.setLane (2, DroolProcessor::LanePitch, 3, 0.77f);          // "gezeichnet"
+        p.setVoiceLocked (5, true);
+        const float lockedLoop = val ("v6_loop"), lockedLane = p.getLane (5, DroolProcessor::LaneChance, 7);
+        const float beforeLoop = val ("v1_loop"), beforeLane = p.getLane (2, DroolProcessor::LanePitch, 3);
+
+        bool intervalsOk = true, changed = false;
+        for (int k = 0; k < 20; ++k)
+        {
+            p.randomiseAll();
+            for (int v = 0; v < 8; ++v)
+            {
+                const int pitch = (int) val ("v" + juce::String (v + 1) + "_pitch");
+                intervalsOk = intervalsOk && juce::Array<int> { -24, -12, -7, -5, 0, 5, 7, 12, 19, 24 }.contains (pitch);
+            }
+            changed = changed || val ("v1_loop") != beforeLoop || p.getLane (2, DroolProcessor::LanePitch, 3) != beforeLane;
+        }
+        const bool lockOk = val ("v6_loop") == lockedLoop && p.getLane (5, DroolProcessor::LaneChance, 7) == lockedLane;
+        for (int k = 0; k < 20; ++k) p.undo();
+        const bool undoOk = val ("v1_loop") == beforeLoop && p.getLane (2, DroolProcessor::LanePitch, 3) == 0.77f && ! p.canUndo();
+        std::printf ("random: changed=%d intervals=%d locked-untouched=%d undo-exact=%d\n", changed, intervalsOk, lockOk, undoOk);
+        ok = ok && changed && intervalsOk && lockOk && undoOk;
+    }
     return ok;
 }
 

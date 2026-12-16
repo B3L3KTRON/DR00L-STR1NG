@@ -66,5 +66,6 @@ Jeder Push auf `main` baut auf GitHub Actions (macOS 15, Intel-Runner) AU, VST3 
 - [x] FX-Bus: 4 Slots für VST3/AU-Effekte, Plugin-Scanner, Editor-Fenster, Bypass, Latenzausgleich, wird mit dem Projekt gespeichert
 - [x] Master-REC: freie Aufnahme des Ausgangs als 24-Bit-WAV (lock-freier FIFO, ~/Music/DR00L STR1NG/Recordings)
 - [x] Smarter Loop-Export: taktgenau ab der nächsten 1 (1–16 Takte), nahtlos (Delay-/Release-Fahne automatisch geschätzt und auf den Anfang gefaltet), Latenzausgleich (FFT + Plugins), optional Stems (M1–M8, FILES, LOOPERS; stille Spuren werden weggelassen) und Normalisierung auf −1 dBFS, ACID-Tempo + SMPL-Loop-Punkte in der WAV, Ziehen-Chip für Drag & Drop direkt in die DAW (~/Music/DR00L STR1NG/Loops)
-- [ ] Seed-Morph (zwischen zwei Seeds überblenden), Seed-Undo/-History
+- [x] Würfel pro Spur + global mit musikalischen Regeln (Pitch nur Oktaven/Quinten/Quarten, polymetrische Loop-Längen, log. Decay, stabile Pegel), CHAOS-Regler, Spuren sperren, UNDO (30 Schritte, Cmd+Z; Cmd+R = alles würfeln)
+- [ ] Seed-Morph (zwischen zwei Seeds überblenden)
 - [ ] MIDI-Learn, Presets

@@ -151,6 +151,7 @@ APVTS::ParameterLayout DroolProcessor::createLayout()
         l.add (std::make_unique<AudioParameterChoice> (ParameterID { fpId (i, "mode"), 1 }, nm + "Mode", StringArray { "FREE", "BAR" }, 0));
     }
 
+    l.add (std::make_unique<AudioParameterFloat>  (ParameterID { "chaos", 1 }, "Chaos", NormalisableRange<float> (0.0f, 1.0f), 0.4f, pct));
     l.add (std::make_unique<AudioParameterChoice> (ParameterID { "exp_bars", 1 }, "Export Bars", StringArray { "1 BAR", "2 BARS", "4 BARS", "8 BARS", "16 BARS" }, 2));
     l.add (std::make_unique<AudioParameterBool>   (ParameterID { "exp_stems", 1 }, "Export Stems", false));
     l.add (std::make_unique<AudioParameterBool>   (ParameterID { "exp_seamless", 1 }, "Export Seamless", true));
@@ -176,6 +177,8 @@ DroolProcessor::DroolProcessor()
     {
         voiceStep[(size_t) v].store (-1);
         voiceHit[(size_t) v].store (0);
+        voiceRandomGen[(size_t) v].store (0);
+        voiceLocked[(size_t) v].store (false);
         auto& p = vp[(size_t) v];
         p.loop    = apvts.getRawParameterValue (vid (v, "loop"));
         p.rate    = apvts.getRawParameterValue (vid (v, "rate"));
@@ -228,6 +231,7 @@ DroolProcessor::DroolProcessor()
     tablesSeed.store (seed);
     delay.setSeed (seed);
 
+    rng.setSeedRandomly();
     setLatencySamples (drool::SpectralFilter::getLatency());
     startTimer (300);
 }
@@ -1039,6 +1043,133 @@ void DroolProcessor::randomiseSeed()
         p->setValueNotifyingHost (p->convertTo0to1 ((float) juce::Random::getSystemRandom().nextInt (100000)));
 }
 
+// --- Zufall mit musikalischen Regeln -----------------------------------------------------------
+
+void DroolProcessor::setParam (const juce::String& id, float value)
+{
+    if (auto* p = apvts.getParameter (id))
+        p->setValueNotifyingHost (p->convertTo0to1 (value));
+}
+
+void DroolProcessor::pushUndo()
+{
+    Snapshot s;
+    s.params = apvts.copyState();
+    s.seed = tablesSeed.load();
+    s.lanes.reserve ((size_t) kNumVoices * kNumLanes * kMaxSteps);
+    for (auto& t : tables) for (auto& l : t.lanes) for (auto& v : l) s.lanes.push_back (v.load());
+    for (int v = 0; v < kNumVoices; ++v) s.locks[(size_t) v] = voiceLocked[(size_t) v].load();
+    undoStack.push_back (std::move (s));
+    if (undoStack.size() > 30) undoStack.erase (undoStack.begin());
+}
+
+bool DroolProcessor::undo()
+{
+    if (undoStack.empty()) return false;
+    auto s = std::move (undoStack.back());
+    undoStack.pop_back();
+
+    // Tabellen-Seed zuerst setzen, damit der Audio-Thread die Lanes nicht neu würfelt
+    const int seedParam = (int) s.params.getChildWithProperty ("id", "seed").getProperty ("value", s.seed);
+    tablesSeed.store (seedParam);
+    apvts.replaceState (s.params.createCopy());
+    size_t k = 0;
+    for (auto& t : tables) for (auto& l : t.lanes) for (auto& v : l) v.store (s.lanes[k++]);
+    tablesSeed.store (seedParam);
+    for (int v = 0; v < kNumVoices; ++v)
+    {
+        voiceLocked[(size_t) v].store (s.locks[(size_t) v]);
+        voiceRandomGen[(size_t) v].fetch_add (1);
+    }
+    randomGeneration.fetch_add (1);
+    return true;
+}
+
+void DroolProcessor::randomiseLane (int v, int lane)
+{
+    pushUndo();
+    drool::RandomTable t;
+    t.generate ((std::uint64_t) rng.nextInt64());
+    VoiceTable tmp;
+    tmp.fromRandom (t);
+    for (int i = 0; i < kMaxSteps; ++i)
+        tables[(size_t) v].lanes[(size_t) lane][(size_t) i].store (tmp.lanes[(size_t) lane][(size_t) i].load());
+    voiceRandomGen[(size_t) v].fetch_add (1);
+}
+
+void DroolProcessor::randomiseVoice (int v, int what, bool withUndo)
+{
+    if (! juce::isPositiveAndBelow (v, kNumVoices)) return;
+    if (withUndo) pushUndo();
+    const float chaos = apvts.getRawParameterValue ("chaos")->load();
+    auto pick = [this] (std::initializer_list<int> xs) { return *(xs.begin() + rng.nextInt ((int) xs.size())); };
+    auto chance = [this] (float p) { return rng.nextFloat() < p; };
+
+    if (what & RandPattern)
+    {
+        drool::RandomTable t;
+        t.generate ((std::uint64_t) rng.nextInt64());
+        tables[(size_t) v].fromRandom (t);
+
+        // Loop-Länge: wenig Chaos = gerade Längen, viel Chaos = krumme Längen gegeneinander
+        int loop = chaos < 0.3f ? pick ({ 4, 8, 8, 12, 16, 16 })
+                 : chaos < 0.7f ? pick ({ 3, 5, 6, 7, 8, 9, 11, 12, 13, 16 })
+                                : pick ({ 3, 5, 7, 9, 11, 13, 15, 17, 19, 23, 27, 32 });
+        setParam (vid (v, "loop"), (float) loop);
+        setParam (vid (v, "density"), juce::jlimit (0.08f, 0.85f, 0.18f + rng.nextFloat() * (0.25f + 0.35f * chaos)));
+    }
+
+    if (what & RandSound)
+    {
+        // Rate: meist 1/16, mit Chaos mehr 1/32, 1/8 und Triolen
+        int rate = 2;
+        const float r = rng.nextFloat();
+        if (r < 0.10f + 0.20f * chaos)      rate = pick ({ 1, 3 });       // Triolen
+        else if (r < 0.20f + 0.30f * chaos) rate = pick ({ 0, 4 });       // 1/32 oder 1/8
+        else if (r < 0.22f + 0.33f * chaos) rate = pick ({ 5 });          // 1/4
+        setParam (vid (v, "rate"), (float) rate);
+
+        // Pitch nur in musikalischen Intervallen
+        int pitch = 0;
+        if (chance (0.15f + 0.55f * chaos))
+            pitch = chaos < 0.5f ? pick ({ -12, 12, 7, -5 }) : pick ({ -24, -12, -7, -5, 5, 7, 12, 19, 24 });
+        setParam (vid (v, "pitch"), (float) pitch);
+
+        setParam (vid (v, "range"), juce::jlimit (0.0f, 1.0f, rng.nextFloat() * (0.15f + 0.8f * chaos)));
+        setParam (vid (v, "decay"), 40.0f * std::pow (60.0f, rng.nextFloat()));        // 40 ms … 2.4 s, logarithmisch
+        setParam (vid (v, "level"), 0.5f + rng.nextFloat() * 0.3f);                     // Mix bleibt stabil
+    }
+
+    voiceRandomGen[(size_t) v].fetch_add (1);
+}
+
+void DroolProcessor::randomiseAll()
+{
+    pushUndo();
+    const float chaos = apvts.getRawParameterValue ("chaos")->load();
+    for (int v = 0; v < kNumVoices; ++v)
+        if (! voiceLocked[(size_t) v].load()) randomiseVoice (v, RandAll, false);
+
+    // Delay musikalisch: Zeiten auf geraden/punktierten 16teln
+    static constexpr int times[] { 2, 3, 4, 6, 8 };
+    setParam ("dly_time", (float) times[rng.nextInt (5)]);
+    setParam ("dly_fb", 0.15f + rng.nextFloat() * (0.25f + 0.25f * chaos));
+    setParam ("dly_seq", rng.nextFloat() * chaos);
+    setParam ("dly_mix", 0.1f + rng.nextFloat() * 0.25f);
+
+    // FFT nur bei viel Chaos ins Spiel bringen
+    if (chaos > 0.6f && rng.nextFloat() < chaos)
+    {
+        setParam ("fft_mode", rng.nextFloat() < 0.3f ? 1.0f : 0.0f);
+        setParam ("fft_thresh", -70.0f + rng.nextFloat() * 40.0f);
+        setParam ("fft_mix", 0.15f + rng.nextFloat() * 0.35f);
+    }
+    else
+        setParam ("fft_mix", 0.0f);
+
+    randomGeneration.fetch_add (1);
+}
+
 // --- State ------------------------------------------------------------------------------
 
 void DroolProcessor::getStateInformation (juce::MemoryBlock& dest)
@@ -1071,6 +1202,9 @@ void DroolProcessor::getStateInformation (juce::MemoryBlock& dest)
     lanes.setProperty ("data", lanesBlock.toBase64Encoding(), nullptr);
     state.appendChild (lanes, nullptr);
 
+    juce::String lockBits;
+    for (auto& l : voiceLocked) lockBits << (l.load() ? '1' : '0');
+    lanes.setProperty ("locks", lockBits, nullptr);
     juce::ValueTree fileTree ("FILES");
     for (int i = 0; i < 2; ++i)
         fileTree.setProperty (i == 0 ? "A" : "B", files[(size_t) i].file.getFullPathName(), nullptr);
@@ -1133,6 +1267,8 @@ void DroolProcessor::setStateInformation (const void* data, int size)
                     for (auto& v : l) v.store (*f++);
             tablesSeed.store ((int) lanes.getProperty ("seed", (int) pSeed->load())); // gezeichnete Werte behalten
         }
+        const auto lockBits = lanes.getProperty ("locks").toString();
+        for (int v = 0; v < kNumVoices; ++v) voiceLocked[(size_t) v].store (v < lockBits.length() && lockBits[v] == '1');
     }
 
     if (auto fileTree = state.getChildWithName ("FILES"); fileTree.isValid())

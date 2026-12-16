@@ -217,6 +217,72 @@ void DropPlayButton::paintButton (juce::Graphics& g, bool over, bool)
 }
 
 // ============================================================================
+// 3D-Würfel
+// ============================================================================
+
+void DiceButton::paint (juce::Graphics& g)
+{
+    const auto b = getLocalBounds().toFloat();
+    const float s = juce::jmin (b.getWidth(), b.getHeight()) * (hover ? 0.36f : 0.33f);
+    const juce::Point<float> c (b.getCentreX(), b.getCentreY() + s * 0.05f);
+
+    // Drehung + kleiner Hüpfer beim Würfeln
+    const float t = spin;
+    const float hop = std::sin (t * juce::MathConstants<float>::pi) * s * 0.5f;
+    juce::Graphics::ScopedSaveState sss (g);
+    g.addTransform (juce::AffineTransform::rotation ((1.0f - (1.0f - t) * (1.0f - t)) * juce::MathConstants<float>::twoPi * 0.75f * (t > 0.0f ? 1.0f : 0.0f), c.x, c.y)
+                        .translated (0.0f, -hop));
+
+    const float k = 0.866f;
+    const juce::Point<float> top (c.x, c.y - s), right (c.x + s * k, c.y - s * 0.5f), mid = c, left (c.x - s * k, c.y - s * 0.5f);
+    const juce::Point<float> bl (c.x - s * k, c.y + s * 0.5f), bot (c.x, c.y + s), br (c.x + s * k, c.y + s * 0.5f);
+
+    auto face = [&g] (juce::Point<float> a, juce::Point<float> b2, juce::Point<float> c2, juce::Point<float> d, juce::Colour col)
+    {
+        juce::Path p;
+        p.startNewSubPath (a); p.lineTo (b2); p.lineTo (c2); p.lineTo (d); p.closeSubPath();
+        g.setColour (col);
+        g.fillPath (p);
+        g.setColour (col.darker (0.6f).withAlpha (0.6f));
+        g.strokePath (p, juce::PathStrokeType (0.8f));
+    };
+
+    const auto base = locked ? look.track : look.liquidAt (hue);
+    face (top, right, mid, left, base.brighter (0.25f));      // Oberseite: Licht
+    face (left, mid, bot, bl, base.darker (0.35f));            // linke Seite
+    face (mid, right, br, bot, base.darker (0.75f));           // rechte Seite: Schatten
+
+    // Augen: Oberseite 1 (als Tropfen), links 2, rechts 3 – bilinear auf die Flächen gelegt
+    auto onFace = [] (juce::Point<float> a, juce::Point<float> b2, juce::Point<float> d, float u, float v)
+    { return a + (b2 - a) * u + (d - a) * v; };
+    const float pr = s * 0.11f;
+    const auto pip = locked ? look.dim : look.bg;
+    drop::fill (g, onFace (left, top, mid, 0.5f, 0.5f).translated (0.0f, pr * 0.3f), pr * 1.1f, pr * 2.4f, 0.0f, pip, 0.0f);
+    g.setColour (pip.withAlpha (0.85f));
+    for (auto uv : { std::pair<float, float> { 0.3f, 0.3f }, { 0.7f, 0.7f } })
+    {
+        const auto q = onFace (left, mid, bl, uv.first, uv.second);
+        g.fillEllipse (q.x - pr * 0.8f, q.y - pr, pr * 1.6f, pr * 2.0f);
+    }
+    for (auto uv : { std::pair<float, float> { 0.25f, 0.25f }, { 0.5f, 0.5f }, { 0.75f, 0.75f } })
+    {
+        const auto q = onFace (mid, right, bot, uv.first, uv.second);
+        g.fillEllipse (q.x - pr * 0.8f, q.y - pr, pr * 1.6f, pr * 2.0f);
+    }
+
+    if (locked)
+    {
+        // kleines Schloss unten rechts
+        const float lx = b.getRight() - 9.0f, ly = b.getBottom() - 9.0f;
+        g.setColour (look.ink);
+        g.fillRoundedRectangle (lx - 4.0f, ly - 2.0f, 8.0f, 6.0f, 1.0f);
+        juce::Path arc;
+        arc.addCentredArc (lx, ly - 2.0f, 2.6f, 3.0f, 0.0f, -juce::MathConstants<float>::halfPi, juce::MathConstants<float>::halfPi, true);
+        g.strokePath (arc, juce::PathStrokeType (1.3f));
+    }
+}
+
+// ============================================================================
 // Ziehen-Chip
 // ============================================================================
 
@@ -341,6 +407,16 @@ DroolEditor::DroolEditor (DroolProcessor& p) : AudioProcessorEditor (&p), proc (
     };
 
     addAndMakeVisible (play);
+
+    globalDice.hue = 0.5f;
+    globalDice.setTooltip (juce::String::fromUTF8 ("Alles würfeln (gesperrte Spuren bleiben)  ·  Stärke über CHAOS"));
+    globalDice.onClick = [this] { proc.randomiseAll(); };
+    globalDice.onMenu = [this] { proc.randomiseAll(); };
+    addAndMakeVisible (globalDice);
+    undoButton.setTooltip (juce::String::fromUTF8 ("Letzten Wurf zurücknehmen (Cmd+Z) – bis zu 30 Schritte"));
+    undoButton.onClick = [this] { proc.undo(); };
+    addAndMakeVisible (undoButton);
+    setWantsKeyboardFocus (true);
     playAtt = std::make_unique<ButtonAtt> (proc.apvts, "play", play);
     addAndMakeVisible (reseed);
     reseed.onClick = [this] { proc.randomiseSeed(); };
@@ -350,6 +426,7 @@ DroolEditor::DroolEditor (DroolProcessor& p) : AudioProcessorEditor (&p), proc (
     kDensity = &makeKnob ("density", "DENSITY");
     kRange   = &makeKnob ("range", "RANGE");
     kMaster  = &makeKnob ("master", "MASTER");
+    kChaos   = &makeKnob ("chaos", "CHAOS");
 
     static const char* ids[] { "loop", "density", "range", "pitch", "decay", "level" };
     for (int v = 0; v < DroolProcessor::kNumVoices; ++v)
@@ -370,6 +447,13 @@ DroolEditor::DroolEditor (DroolProcessor& p) : AudioProcessorEditor (&p), proc (
 
         r.mute.setClickingTogglesState (true);
         addAndMakeVisible (r.mute);
+
+        r.dice = std::make_unique<DiceButton> (look);
+        r.dice->hue = (float) v / 7.0f;
+        r.dice->setTooltip (juce::String::fromUTF8 ("Würfeln: Pattern + Sound dieser Spur  ·  Rechtsklick: nur Pattern / nur Sound / Tabelle / sperren"));
+        r.dice->onClick = [this, v] { proc.randomiseVoice (v, DroolProcessor::RandAll); };
+        r.dice->onMenu = [this, v] { showDiceMenu (v); };
+        addAndMakeVisible (*r.dice);
         r.muteAtt = std::make_unique<ButtonAtt> (proc.apvts, pre + "mute", r.mute);
 
         for (size_t k = 0; k < 6; ++k)
@@ -637,6 +721,43 @@ void DroolEditor::filesDropped (const juce::StringArray& files, int x, int y)
     }
 }
 
+// --- Würfel ---------------------------------------------------------------------
+
+void DroolEditor::showDiceMenu (int v)
+{
+    static const char* laneNames[] { "CHANCE", "PITCH", "START", "PAN", "LEVEL", "REV" };
+    juce::PopupMenu m;
+    m.addItem (1, "Pattern + Sound");
+    m.addItem (2, "Nur Pattern (Tabelle, Loop, Dichte)");
+    m.addItem (3, "Nur Sound (Rate, Pitch, Range, Decay, Level)");
+    if (lane >= 0) m.addItem (4, juce::String ("Nur Tabelle ") + laneNames[lane]);
+    m.addSeparator();
+    m.addItem (5, juce::String::fromUTF8 ("Spur sperren (globaler Würfel lässt sie in Ruhe)"), true, proc.isVoiceLocked (v));
+    m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (rows[(size_t) v].dice.get()),
+                     [sp = juce::Component::SafePointer<DroolEditor> (this), v] (int r)
+                     {
+                         if (sp == nullptr || r == 0) return;
+                         auto& p = sp->proc;
+                         if (r == 1) p.randomiseVoice (v, DroolProcessor::RandAll);
+                         if (r == 2) p.randomiseVoice (v, DroolProcessor::RandPattern);
+                         if (r == 3) p.randomiseVoice (v, DroolProcessor::RandSound);
+                         if (r == 4 && sp->lane >= 0) p.randomiseLane (v, sp->lane);
+                         if (r == 5)
+                         {
+                             p.setVoiceLocked (v, ! p.isVoiceLocked (v));
+                             sp->rows[(size_t) v].dice->locked = p.isVoiceLocked (v);
+                             sp->rows[(size_t) v].dice->repaint();
+                         }
+                     });
+}
+
+bool DroolEditor::keyPressed (const juce::KeyPress& k)
+{
+    if (k == juce::KeyPress ('z', juce::ModifierKeys::commandModifier, 0)) { proc.undo(); return true; }
+    if (k == juce::KeyPress ('r', juce::ModifierKeys::commandModifier, 0)) { proc.randomiseAll(); return true; }
+    return false;
+}
+
 // --- Animation ------------------------------------------------------------------
 
 juce::Slider* DroolEditor::findKnob (const juce::String& labelText)
@@ -829,6 +950,34 @@ void DroolEditor::tick (float dt)
         loopUI[(size_t) i].rec.setButtonText (juce::String::fromUTF8 (recText[st]));
         loopUI[(size_t) i].rec.setToggleState (st == 1 || st == 2, juce::dontSendNotification);
     }
+    // Würfel: Wurf erkennen -> Würfel dreht sich, Tropfen der Spur poppen neu auf
+    {
+        const int gg = proc.randomGeneration.load();
+        if (gg != lastGlobalRandomGen)
+        {
+            lastGlobalRandomGen = gg;
+            seedChangeTime = clockSec;
+            globalDice.spin = 1.0f;
+        }
+        globalDice.spin = juce::jmax (0.0f, globalDice.spin - dt * 2.2f);
+        globalDice.repaint();
+        undoButton.setEnabled (proc.canUndo());
+
+        for (int v = 0; v < DroolProcessor::kNumVoices; ++v)
+        {
+            auto& r = rows[(size_t) v];
+            const int g = proc.voiceRandomGen[(size_t) v].load();
+            if (g != r.lastRandomGen)
+            {
+                r.lastRandomGen = g;
+                r.dice->spin = 1.0f;
+                r.popStart = clockSec + (float) v * 0.05f; // sofort, unabhängig von der Zeilen-Staffelung
+            }
+            if (r.dice->spin > 0.0f) { r.dice->spin = juce::jmax (0.0f, r.dice->spin - dt * 2.5f); r.dice->repaint(); }
+            if (r.dice->locked != proc.isVoiceLocked (v)) { r.dice->locked = proc.isVoiceLocked (v); r.dice->repaint(); }
+        }
+    }
+
     // Recording & Export
     {
         const bool rec = proc.isMasterRecording();
@@ -977,10 +1126,9 @@ void DroolEditor::paintHeader (juce::Graphics& g)
     drop::fill (g, { x0 + wDR + 0.5f * w0, base + 11.0f + wob }, 3.2f, 10.0f + wob, 0.0f, look.accent, 0.0f);
     drop::fill (g, { x0 + wDR + 1.5f * w0, base + 17.0f - wob }, 2.4f, 16.0f - wob, 0.0f, look.accent, 0.0f);
 
-    g.setFont (mono (11.0f));
-    g.setColour (look.dim);
-    g.drawText ("8 RANDOM SAMPLER MODULES // AFTER TWERK 2004", juce::Rectangle<float> (x0 + 260.0f, base - 12.0f, 330.0f, 14.0f),
-                juce::Justification::centredLeft);
+    g.setFont (mono (10.0f));
+    g.setColour (look.dim.withAlpha (0.8f));
+    g.drawText ("AFTER TWERK 2004", juce::Rectangle<float> (x0 + 110.0f, base + 8.0f, 160.0f, 12.0f), juce::Justification::centredLeft);
     paintMeter (g);
 }
 
@@ -1088,7 +1236,8 @@ void DroolEditor::paintVoices (juce::Graphics& g)
             const float x = x0 + (float) i * sp;
             const float y = stringY (x);
             // Pop-in nach Reseed (und beim Öffnen): Zeile für Zeile, Step für Step
-            const float pt = juce::jlimit (0.0f, 1.0f, (clockSec - seedChangeTime - (float) v * 0.05f - (float) i * 0.008f) / 0.3f);
+            const float popBase = juce::jmax (seedChangeTime, r.popStart);
+            const float pt = juce::jlimit (0.0f, 1.0f, (clockSec - popBase - (float) v * 0.05f - (float) i * 0.008f) / 0.3f);
             const float pop = pt <= 0.0f ? 0.0f : 1.0f + 2.70158f * std::pow (pt - 1.0f, 3.0f) + 1.70158f * std::pow (pt - 1.0f, 2.0f);
 
             if (r.trig[(size_t) i] && pop > 0.02f)
@@ -1504,6 +1653,11 @@ void DroolEditor::resized()
     headerKnob (kBpm, 84);
     h.removeFromRight (6);
     play.setBounds (h.removeFromRight (56).withSizeKeepingCentre (56, 64));
+    h.removeFromRight (18);
+    undoButton.setBounds (h.removeFromRight (60).withSizeKeepingCentre (60, 28));
+    h.removeFromRight (4);
+    headerKnob (kChaos, 64);
+    globalDice.setBounds (h.removeFromRight (60).withSizeKeepingCentre (60, 64));
 
     // Modulzeilen
     auto va = voicesArea.withTrimmedTop (18);
@@ -1522,6 +1676,8 @@ void DroolEditor::resized()
         for (auto* k : r.knobs) k->slider.setBounds (row.removeFromLeft (46).withSizeKeepingCentre (42, 42));
         row.removeFromLeft (8);
         r.mute.setBounds (row.removeFromLeft (40).withSizeKeepingCentre (40, 26));
+        row.removeFromLeft (6);
+        r.dice->setBounds (row.removeFromLeft (40).withSizeKeepingCentre (40, 40));
     }
     for (int v = 0; v < DroolProcessor::kNumVoices; ++v)
         laneEditors[(size_t) v].setBounds (rows[(size_t) v].stringArea);

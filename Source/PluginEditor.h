@@ -138,6 +138,30 @@ private:
     std::function<void()> onClosed;
 };
 
+// Würfel als klares 3D-Objekt (isometrischer Würfel, Oberseite in Tropfenfarbe).
+// Klick = würfeln, Rechtsklick = Menü. Dreht sich beim Würfeln einmal um sich selbst.
+class DiceButton : public juce::Component, public juce::SettableTooltipClient
+{
+public:
+    explicit DiceButton (DroolLook& l) : look (l) {}
+    std::function<void()> onClick, onMenu;
+    bool locked = false;
+    float spin = 0.0f;   // 1 -> 0 nach dem Würfeln
+    float hue = 0.0f;    // Position im Tropfen-Verlauf
+    void paint (juce::Graphics&) override;
+    void mouseEnter (const juce::MouseEvent&) override { hover = true; repaint(); }
+    void mouseExit (const juce::MouseEvent&) override { hover = false; repaint(); }
+    void mouseUp (const juce::MouseEvent& e) override
+    {
+        if (! getLocalBounds().contains (e.getPosition())) return;
+        if (e.mods.isPopupMenu()) { if (onMenu) onMenu(); }
+        else if (onClick) onClick();
+    }
+private:
+    DroolLook& look;
+    bool hover = false;
+};
+
 // Ziehen-Chip: der letzte Export als Tropfen-Pille. Ziehen = Datei(en) in die DAW, Klick = im Finder zeigen.
 class DragChip : public juce::Component, public juce::SettableTooltipClient
 {
@@ -208,6 +232,9 @@ private:
         std::unique_ptr<ButtonAtt> muteAtt;
         std::array<Knob*, 6> knobs {}; // loop, density, range, pitch, decay, level
         juce::Rectangle<int> bounds, stringArea;
+        std::unique_ptr<DiceButton> dice;
+        int lastRandomGen = 0;
+        float popStart = -100.0f;
         int lastHit = 0;
         float flash = 0.0f, wobble = 0.0f, wobblePhase = 0.0f;
         // Pattern-Cache für die Darstellung
@@ -252,6 +279,12 @@ private:
     std::array<VoiceRow, DroolProcessor::kNumVoices> rows;
 
     juce::TextButton themeButton { "LOOK" };
+    DiceButton globalDice { look };
+    juce::TextButton undoButton { "UNDO" };
+    Knob* kChaos = nullptr;
+    int lastGlobalRandomGen = 0;
+    void showDiceMenu (int v);
+    bool keyPressed (const juce::KeyPress&) override;
     DropPlayButton play { look };
     juce::TextButton reseed { "RESEED" };
     std::unique_ptr<ButtonAtt> playAtt;
